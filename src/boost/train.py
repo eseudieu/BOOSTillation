@@ -10,12 +10,12 @@ class BOOSTedModel:
         dataloader,
         F: List[Tuple[Callable, float]],
         eps: float,
+        p_star: Callable,
     ):
         if eps <= 0:
             raise ValueError("eps must be positive.")
         self.p_0 = p_0
         self.a = 1 # Coefficient for p_0
-        self.dataloader = dataloader
 
         # Distinguishing advantage threshold
         self.eps = eps
@@ -23,6 +23,14 @@ class BOOSTedModel:
         self.F = F
         # List of tuples of function and corresponding proportion to p_0
         self.W = [0 for _ in F] # Weights for each function in F
+
+        self.dataloader = []
+        with torch.no_grad():
+            for data in dataloader:
+                p_star_values = self._as_vector(p_star(data)).detach().cpu()
+                self.dataloader.append((data, p_star_values))
+        if not self.dataloader:
+            raise ValueError("dataloader must contain at least one batch.")
 
     @staticmethod
     def _as_vector(values, device=None):
@@ -68,18 +76,17 @@ class BOOSTedModel:
         
         return int(violations[0].item())
 
-    def BOOST(self, p_star) -> None:
+    def BOOST(self) -> None:
         while True:
             advantages = None
             n_samples = 0
-            for data in self.dataloader:
+            for data, p_star_values in self.dataloader:
                 # Compute p - p*
                 with torch.no_grad():
                     p, function_values = self._distribution_and_function_values(data)
-                    p_star_values = self._as_vector(p_star(data), device=p.device)
                 assert(p.shape == p_star_values.shape)
 
-                delta_p = p - p_star_values.to(dtype=p.dtype)
+                delta_p = p - p_star_values.to(device=p.device, dtype=p.dtype)
                 if advantages is None:
                     advantages = torch.zeros(
                         len(self.F), device=p.device, dtype=p.dtype
