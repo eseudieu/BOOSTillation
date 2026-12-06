@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Generated checkpoints and experiment outputs
+models/teacher/*
+models/student/*
+models/sft/*
+models/kl/*
+models/boost/*
+results/*
+!models/teacher/.gitkeep
+!models/student/.gitkeep
+!models/sft/.gitkeep
+!models/kl/.gitkeep
+!models/boost/.gitkeep
+!results/.gitkeep
