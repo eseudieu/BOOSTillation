@@ -37,20 +37,52 @@ def prompt_messages(row: dict[str, Any]) -> list[dict[str, str]] | None:
     return messages
 
 
-def load_prompts(
-    split: str, limit: int, seed: int, revision: str
-) -> list[dict[str, Any]]:
-    dataset = load_dataset(DATASET_ID, split=split, revision=revision)
-    dataset = dataset.shuffle(seed=seed)
-    dataset = dataset.select(range(min(limit, len(dataset))))
+def prompt_fingerprint(messages: list[dict[str, str]]) -> str:
+    return json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
+
+def collect_unique_prompts(
+    rows,
+    split: str,
+    limit: int,
+    seen_ids: set[str] | None = None,
+    seen_fingerprints: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    seen_ids = seen_ids if seen_ids is not None else set()
+    seen_fingerprints = (
+        seen_fingerprints if seen_fingerprints is not None else set()
+    )
     prompts = []
-    for index, row in enumerate(dataset):
+    for index, row in enumerate(rows):
         messages = prompt_messages(row)
         if messages is None:
             continue
-        prompt_id = row.get("prompt_id") or f"{split}-{index}"
-        prompts.append({"id": str(prompt_id), "messages": messages})
+        prompt_id = str(row.get("prompt_id") or f"{split}-{index}")
+        fingerprint = prompt_fingerprint(messages)
+        if prompt_id in seen_ids or fingerprint in seen_fingerprints:
+            continue
+
+        seen_ids.add(prompt_id)
+        seen_fingerprints.add(fingerprint)
+        prompts.append({"id": prompt_id, "messages": messages})
+        if len(prompts) == limit:
+            break
+    return prompts
+
+
+def load_prompts(
+    split: str,
+    limit: int,
+    seed: int,
+    revision: str,
+    seen_ids: set[str],
+    seen_fingerprints: set[str],
+) -> list[dict[str, Any]]:
+    dataset = load_dataset(DATASET_ID, split=split, revision=revision)
+    dataset = dataset.shuffle(seed=seed)
+    prompts = collect_unique_prompts(
+        dataset, split, limit, seen_ids, seen_fingerprints
+    )
     if not prompts:
         raise ValueError(f"No usable chat prompts found in the {split} split.")
     return prompts
@@ -125,23 +157,51 @@ def generate_completions(
 def prepare(args: argparse.Namespace) -> None:
     output_dir = ROOT / args.output_dir
     train_path = output_dir / "train.jsonl"
+    validation_path = output_dir / "validation.jsonl"
     test_path = output_dir / "test_prompts.jsonl"
     metadata_path = output_dir / "metadata.json"
-    if not args.overwrite and any(path.exists() for path in (train_path, test_path)):
+    if not args.overwrite and any(
+        path.exists() for path in (train_path, validation_path, test_path, metadata_path)
+    ):
         raise FileExistsError(
             f"Prepared data already exists in {output_dir}; pass --overwrite to replace it."
         )
 
+    seen_ids: set[str] = set()
+    seen_fingerprints: set[str] = set()
     train_prompts = load_prompts(
-        "train_sft", args.train_limit, args.seed, args.dataset_revision
+        "train_sft",
+        args.train_limit + args.validation_limit,
+        args.seed,
+        args.dataset_revision,
+        seen_ids,
+        seen_fingerprints,
     )
+    validation_prompts = train_prompts[args.train_limit :]
+    train_prompts = train_prompts[: args.train_limit]
     test_prompts = load_prompts(
-        "test_sft", args.eval_limit, args.seed, args.dataset_revision
+        "test_sft",
+        args.test_limit,
+        args.seed,
+        args.dataset_revision,
+        seen_ids,
+        seen_fingerprints,
     )
-    train_ids = {record["id"] for record in train_prompts}
-    test_prompts = [record for record in test_prompts if record["id"] not in train_ids]
-    if not test_prompts:
-        raise ValueError("No held-out prompts remain after removing overlap.")
+    if len(train_prompts) != args.train_limit:
+        raise ValueError(
+            f"Requested {args.train_limit} training prompts, found "
+            f"{len(train_prompts)}."
+        )
+    if len(validation_prompts) != args.validation_limit:
+        raise ValueError(
+            f"Requested {args.validation_limit} validation prompts, found "
+            f"{len(validation_prompts)}."
+        )
+    if len(test_prompts) != args.test_limit:
+        raise ValueError(
+            f"Requested {args.test_limit} test prompts after de-duplication, "
+            f"found {len(test_prompts)}."
+        )
 
     model_config = load_model_config(ROOT / "config" / args.family / "teacher.json")
     tokenizer = make_tokenizer(model_config)
@@ -165,6 +225,17 @@ def prepare(args: argparse.Namespace) -> None:
         model_config["model_name_or_path"],
         train_path,
     )
+    generate_completions(
+        validation_prompts,
+        tokenizer,
+        model,
+        training_device,
+        args.batch_size,
+        args.max_prompt_length,
+        args.max_new_tokens,
+        model_config["model_name_or_path"],
+        validation_path,
+    )
     with test_path.open("w", encoding="utf-8") as data_file:
         for record in test_prompts:
             data_file.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -173,9 +244,16 @@ def prepare(args: argparse.Namespace) -> None:
         "dataset": DATASET_ID,
         "dataset_revision": args.dataset_revision,
         "train_split": "train_sft",
+        "validation_split": "train_sft",
         "test_split": "test_sft",
         "train_limit": args.train_limit,
-        "eval_limit": args.eval_limit,
+        "validation_limit": args.validation_limit,
+        "test_limit": args.test_limit,
+        "actual_counts": {
+            "train": len(train_prompts),
+            "validation": len(validation_prompts),
+            "test": len(test_prompts),
+        },
         "seed": args.seed,
         "teacher_model": model_config["model_name_or_path"],
         "generation": {
@@ -193,7 +271,8 @@ def main() -> None:
     )
     parser.add_argument("--family", choices=("qwen", "llama"), required=True)
     parser.add_argument("--train-limit", type=int, default=1000)
-    parser.add_argument("--eval-limit", type=int, default=200)
+    parser.add_argument("--validation-limit", type=int, default=100)
+    parser.add_argument("--test-limit", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--max-prompt-length", type=int, default=384)
@@ -203,7 +282,8 @@ def main() -> None:
     args = parser.parse_args()
     if min(
         args.train_limit,
-        args.eval_limit,
+        args.validation_limit,
+        args.test_limit,
         args.batch_size,
         args.max_prompt_length,
         args.max_new_tokens,

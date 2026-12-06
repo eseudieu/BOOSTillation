@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from src.common import make_dataloader
-from src.data.prepare_ultrachat import prompt_messages
+from src.data.prepare_ultrachat import collect_unique_prompts, prompt_messages
 
 
 class CharacterTokenizer:
@@ -22,6 +22,45 @@ class CharacterTokenizer:
 
 
 class ConversationDataTests(unittest.TestCase):
+    def test_prompt_selection_deduplicates_content_across_splits(self):
+        seen_ids = set()
+        seen_fingerprints = set()
+        train = collect_unique_prompts(
+            [
+                {
+                    "prompt_id": "train-1",
+                    "messages": [{"role": "user", "content": "same prompt"}],
+                },
+                {
+                    "prompt_id": "train-2",
+                    "messages": [{"role": "user", "content": "another prompt"}],
+                },
+            ],
+            "train_sft",
+            2,
+            seen_ids,
+            seen_fingerprints,
+        )
+        test = collect_unique_prompts(
+            [
+                {
+                    "prompt_id": "test-1",
+                    "messages": [{"role": "user", "content": "same prompt"}],
+                },
+                {
+                    "prompt_id": "test-2",
+                    "messages": [{"role": "user", "content": "held out"}],
+                },
+            ],
+            "test_sft",
+            1,
+            seen_ids,
+            seen_fingerprints,
+        )
+
+        self.assertEqual(len(train), 2)
+        self.assertEqual([record["id"] for record in test], ["test-2"])
+
     def test_ultrachat_prompt_drops_final_assistant_answer(self):
         messages = prompt_messages(
             {

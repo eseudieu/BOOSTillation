@@ -43,16 +43,20 @@ python -m src.data.prepare_ultrachat --family qwen
 python -m src.data.prepare_ultrachat --family llama
 ```
 
-By default this prepares 1,000 training prompts and 200 held-out prompts. Use
-`--train-limit`, `--eval-limit`, `--seed`, and `--dataset-revision` to control
-the sample. The generated data is local and ignored by Git. UltraChat's
+By default this prepares 1,000 training prompts, 100 validation prompts, and
+200 test prompts. Training and validation prompts are sampled from
+`train_sft`; test prompts come from `test_sft`. Exact duplicate message
+histories and prompt IDs are filtered across the sets. Use `--train-limit`,
+`--validation-limit`, `--test-limit`, `--seed`, and `--dataset-revision` to
+control the sample. The generated data is local and ignored by Git. UltraChat's
 dataset card lists an MIT license and notes its conversations were generated
 by ChatGPT; review the card and your intended use before relying on it. See
 [data/README.md](data/README.md) for the JSONL format.
 
 The family-specific SFT/KL configs point to the resulting
-`data/<family>/train.jsonl`. Training parameters are in each family's
-`sft.json` and `kl.json`.
+`data/<family>/train.jsonl`. Use `validation.jsonl` for model selection and
+BOOST threshold tuning; keep `test_prompts.jsonl` untouched until final
+evaluation. Training parameters are in each family's `sft.json` and `kl.json`.
 
 ## Training
 
