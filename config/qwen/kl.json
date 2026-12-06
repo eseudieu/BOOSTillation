@@ -1,7 +1,7 @@
 {
   "teacher_config": "config/qwen/teacher.json",
   "student_config": "config/qwen/student.json",
-  "data_path": "data/train.jsonl",
+  "data_path": "data/qwen/train.jsonl",
   "output_dir": "models/qwen/kl",
   "epochs": 1,
   "batch_size": 2,

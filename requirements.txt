@@ -1,3 +1,5 @@
 torch>=2.1
 transformers>=4.40,<5
+huggingface_hub>=0.34,<1.0
 numpy>=1.25
+datasets>=3.0,<5

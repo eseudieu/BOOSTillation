@@ -10,12 +10,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class TextDataset(Dataset[str]):
+class CompletionDataset(Dataset[dict[str, Any]]):
     def __init__(self, path: Path) -> None:
         if not path.is_file():
             raise FileNotFoundError(f"Training data file does not exist: {path}")
 
-        self.texts: list[str] = []
+        self.records: list[dict[str, Any]] = []
         with path.open(encoding="utf-8") as data_file:
             for line_number, line in enumerate(data_file, start=1):
                 if not line.strip():
@@ -26,21 +26,46 @@ class TextDataset(Dataset[str]):
                     raise ValueError(
                         f"Invalid JSON on line {line_number} of {path}"
                     ) from error
-                text = record.get("text") if isinstance(record, dict) else None
-                if not isinstance(text, str) or not text.strip():
+                messages = record.get("messages") if isinstance(record, dict) else None
+                completion = (
+                    record.get("completion") if isinstance(record, dict) else None
+                )
+                if not isinstance(messages, list) or not messages:
                     raise ValueError(
-                        f"Line {line_number} of {path} must contain non-empty text"
+                        f"Line {line_number} of {path} must contain a non-empty "
+                        "'messages' list"
                     )
-                self.texts.append(text)
+                for message in messages:
+                    if (
+                        not isinstance(message, dict)
+                        or message.get("role") not in {"system", "user", "assistant"}
+                        or not isinstance(message.get("content"), str)
+                    ):
+                        raise ValueError(
+                            f"Line {line_number} of {path} contains an invalid "
+                            "chat message"
+                        )
+                if not isinstance(completion, str) or not completion.strip():
+                    raise ValueError(
+                        f"Line {line_number} of {path} must contain a non-empty "
+                        "'completion'"
+                    )
+                self.records.append(
+                    {
+                        "id": record.get("id", str(line_number)),
+                        "messages": messages,
+                        "completion": completion,
+                    }
+                )
 
-        if not self.texts:
-            raise ValueError(f"Training data file contains no text records: {path}")
+        if not self.records:
+            raise ValueError(f"Training data file contains no records: {path}")
 
-    def __getitem__(self, index: int) -> str:
-        return self.texts[index]
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return self.records[index]
 
     def __len__(self) -> int:
-        return len(self.texts)
+        return len(self.records)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -81,22 +106,68 @@ def make_tokenizer(model_config: dict[str, Any]) -> Any:
 
 def make_dataloader(
     config: dict[str, Any], tokenizer: Any
-) -> DataLoader[str]:
+) -> DataLoader[dict[str, torch.Tensor]]:
     data_path = ROOT / config["data_path"]
-    dataset = TextDataset(data_path)
+    dataset = CompletionDataset(data_path)
     max_length = config["max_length"]
 
-    def collate(texts: list[str]) -> dict[str, torch.Tensor]:
-        batch = tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
+    def collate(records: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        sequences: list[list[int]] = []
+        labels: list[list[int]] = []
+        for record in records:
+            prompt_ids = tokenizer.apply_chat_template(
+                record["messages"],
+                tokenize=True,
+                add_generation_prompt=True,
+            )
+            conversation_ids = tokenizer.apply_chat_template(
+                [
+                    *record["messages"],
+                    {"role": "assistant", "content": record["completion"]},
+                ],
+                tokenize=True,
+                add_generation_prompt=False,
+            )
+            if conversation_ids[: len(prompt_ids)] != prompt_ids:
+                raise ValueError(
+                    "The chat template's generation prompt is not a prefix of "
+                    f"the completed conversation (record {record['id']})."
+                )
+
+            completion_ids = conversation_ids[len(prompt_ids) :]
+            if not completion_ids:
+                raise ValueError(
+                    f"Record {record['id']} has no completion tokens after "
+                    "tokenization."
+                )
+            if len(completion_ids) >= max_length:
+                completion_ids = completion_ids[: max_length - 1]
+                prompt_ids = prompt_ids[-1:]
+            else:
+                prompt_ids = prompt_ids[-(max_length - len(completion_ids)) :]
+
+            input_ids = prompt_ids + completion_ids
+            sequences.append(input_ids)
+            labels.append([-100] * len(prompt_ids) + completion_ids)
+
+        batch_length = max(len(sequence) for sequence in sequences)
+        input_ids = torch.full(
+            (len(sequences), batch_length),
+            tokenizer.pad_token_id,
+            dtype=torch.long,
         )
+        attention_mask = torch.zeros_like(input_ids)
+        label_ids = torch.full_like(input_ids, -100)
+        for index, (sequence, target_ids) in enumerate(zip(sequences, labels)):
+            sequence_length = len(sequence)
+            input_ids[index, :sequence_length] = torch.tensor(sequence)
+            attention_mask[index, :sequence_length] = 1
+            label_ids[index, :sequence_length] = torch.tensor(target_ids)
+
         return {
-            "input_ids": batch["input_ids"],
-            "attention_mask": batch["attention_mask"],
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": label_ids,
         }
 
     return DataLoader(

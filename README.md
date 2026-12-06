@@ -33,9 +33,26 @@ hf auth login
 
 Do not put the access token in this repository.
 
-Add your JSONL training file at `data/train.jsonl`; each line must be a JSON
-object with a non-empty `text` field. See [data/README.md](data/README.md).
-Training parameters are in each family's `sft.json` and `kl.json`.
+Prepare a small UltraChat pilot set for each family. The command downloads the
+`train_sft` and `test_sft` splits, samples with a fixed seed, generates greedy
+completions from that family's teacher, and writes the training examples plus
+held-out prompts under `data/<family>/`:
+
+```bash
+python -m src.data.prepare_ultrachat --family qwen
+python -m src.data.prepare_ultrachat --family llama
+```
+
+By default this prepares 1,000 training prompts and 200 held-out prompts. Use
+`--train-limit`, `--eval-limit`, `--seed`, and `--dataset-revision` to control
+the sample. The generated data is local and ignored by Git. UltraChat's
+dataset card lists an MIT license and notes its conversations were generated
+by ChatGPT; review the card and your intended use before relying on it. See
+[data/README.md](data/README.md) for the JSONL format.
+
+The family-specific SFT/KL configs point to the resulting
+`data/<family>/train.jsonl`. Training parameters are in each family's
+`sft.json` and `kl.json`.
 
 ## Training
 
@@ -47,6 +64,9 @@ python -m src.kl.train --config config/qwen/kl.json
 python -m src.sft.train --config config/llama/sft.json
 python -m src.kl.train --config config/llama/kl.json
 ```
+
+Without `--config`, the training commands use the Qwen configs in
+`config/sft.json` and `config/kl.json`.
 
 Family-specific outputs are saved under `models/qwen/` and `models/llama/`.
 Model checkpoints and experiment results are excluded from version control.

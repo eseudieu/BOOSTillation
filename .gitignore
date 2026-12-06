@@ -11,6 +11,8 @@ models/boost/*
 models/qwen/
 models/llama/
 results/*
+data/qwen/
+data/llama/
 !models/teacher/.gitkeep
 !models/student/.gitkeep
 !models/sft/.gitkeep

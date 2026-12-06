@@ -1,7 +1,7 @@
 {
   "teacher_config": "config/llama/teacher.json",
   "student_config": "config/llama/student.json",
-  "data_path": "data/train.jsonl",
+  "data_path": "data/llama/train.jsonl",
   "output_dir": "models/llama/kl",
   "epochs": 1,
   "batch_size": 2,

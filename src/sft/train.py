@@ -36,11 +36,12 @@ def train(config_path: Path) -> None:
         for batch in dataloader:
             input_ids = batch["input_ids"].to(training_device)
             attention_mask = batch["attention_mask"].to(training_device)
+            labels = batch["labels"].to(training_device)
             optimizer.zero_grad()
             loss = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
-                labels=input_ids.masked_fill(attention_mask == 0, -100),
+                labels=labels,
             ).loss
             loss.backward()
             optimizer.step()

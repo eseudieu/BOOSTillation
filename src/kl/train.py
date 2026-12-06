@@ -56,6 +56,7 @@ def train(config_path: Path) -> None:
         for batch in dataloader:
             input_ids = batch["input_ids"].to(training_device)
             attention_mask = batch["attention_mask"].to(training_device)
+            target_mask = batch["labels"][:, 1:].to(training_device) != -100
             optimizer.zero_grad()
             student_logits = student(
                 input_ids=input_ids, attention_mask=attention_mask
@@ -75,7 +76,6 @@ def train(config_path: Path) -> None:
                 F.softmax(teacher_logits[:, :-1] / temperature, dim=-1),
                 reduction="none",
             ).sum(dim=-1)
-            target_mask = attention_mask[:, 1:]
             loss = (
                 (per_token_kl * target_mask).sum()
                 / target_mask.sum().clamp_min(1)

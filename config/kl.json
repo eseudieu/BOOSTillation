@@ -1,8 +1,8 @@
 {
-  "teacher_config": "config/teacher.json",
-  "student_config": "config/student.json",
-  "data_path": "data/train.jsonl",
-  "output_dir": "models/kl",
+  "teacher_config": "config/qwen/teacher.json",
+  "student_config": "config/qwen/student.json",
+  "data_path": "data/qwen/train.jsonl",
+  "output_dir": "models/qwen/kl",
   "epochs": 1,
   "batch_size": 2,
   "max_length": 512,
