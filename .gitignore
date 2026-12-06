@@ -10,6 +10,7 @@ models/kl/*
 models/boost/*
 models/qwen/
 models/llama/
+logs/*
 results/*
 data/qwen/
 data/llama/
