@@ -31,7 +31,9 @@ class BoostedModelTests(unittest.TestCase):
             self.assertIs(data, expected_data)
             torch.testing.assert_close(p_star_values, torch.full((2,), 0.5))
 
-        model.BOOST()
+        elapsed_seconds = model.BOOST()
+        self.assertIsInstance(elapsed_seconds, float)
+        self.assertGreaterEqual(elapsed_seconds, 0.0)
         self.assertEqual(p_star_calls, batches)
 
 

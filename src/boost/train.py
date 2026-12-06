@@ -1,5 +1,6 @@
 from typing import Tuple, List
 from collections.abc import Callable
+from time import perf_counter
 
 import torch
 
@@ -76,7 +77,8 @@ class BOOSTedModel:
         
         return int(violations[0].item())
 
-    def BOOST(self) -> None:
+    def BOOST(self) -> float:
+        start_time = perf_counter()
         while True:
             advantages = None
             n_samples = 0
@@ -98,7 +100,7 @@ class BOOSTedModel:
             assert(n_samples > 0)
             t = self.AUDIT(advantages, n_samples)
             if t is None:
-                return
+                return perf_counter() - start_time
 
             eta = int(torch.sign(self.eps * advantages[t]).item())
             self.W[t] -= eta
