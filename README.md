@@ -31,7 +31,9 @@ Hugging Face, then authenticate on the training machine with:
 hf auth login
 ```
 
-Do not put the access token in this repository.
+Do not put the access token in this repository. Qwen2.5 uses Alibaba's Qwen
+Research License, which is limited to non-commercial purposes; review the
+license for your intended use.
 
 Prepare a small UltraChat pilot set for each family. The command downloads the
 `train_sft` and `test_sft` splits, samples with a fixed seed, generates greedy

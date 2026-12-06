@@ -1,0 +1,10 @@
+{
+  "student_config": "config/llama/student.json",
+  "data_path": "data/llama/pilot.jsonl",
+  "output_dir": "models/llama/sft_pilot",
+  "epochs": 1,
+  "batch_size": 1,
+  "max_length": 256,
+  "learning_rate": 0.00002,
+  "model_dtype": "auto"
+}

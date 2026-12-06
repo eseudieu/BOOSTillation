@@ -22,6 +22,9 @@ def train(config_path: Path) -> None:
     validate_training_config(config, with_temperature=True)
     teacher_config = load_model_config(ROOT / config["teacher_config"])
     student_config = load_model_config(ROOT / config["student_config"])
+    teacher_device_name = config.get("teacher_device", "training")
+    if teacher_device_name not in {"training", "cpu"}:
+        raise ValueError("teacher_device must be 'training' or 'cpu'")
     teacher_tokenizer = make_tokenizer(teacher_config)
     tokenizer = make_tokenizer(student_config)
     if (
@@ -35,11 +38,21 @@ def train(config_path: Path) -> None:
 
     dataloader = make_dataloader(config, tokenizer)
     training_device = device()
+    teacher_device = (
+        torch.device("cpu")
+        if teacher_device_name == "cpu"
+        else training_device
+    )
     teacher = AutoModelForCausalLM.from_pretrained(
-        teacher_config["model_name_or_path"]
-    ).to(training_device)
+        teacher_config["model_name_or_path"],
+        torch_dtype="auto",
+    ).to(teacher_device)
+    student_dtype = config.get("student_dtype")
+    if student_dtype not in (None, "auto"):
+        raise ValueError("student_dtype must be 'auto' when specified")
     student = AutoModelForCausalLM.from_pretrained(
-        student_config["model_name_or_path"]
+        student_config["model_name_or_path"],
+        **({"torch_dtype": student_dtype} if student_dtype else {}),
     ).to(training_device)
     teacher.config.pad_token_id = tokenizer.pad_token_id
     student.config.pad_token_id = tokenizer.pad_token_id
@@ -63,8 +76,9 @@ def train(config_path: Path) -> None:
             ).logits
             with torch.no_grad():
                 teacher_logits = teacher(
-                    input_ids=input_ids, attention_mask=attention_mask
-                ).logits
+                    input_ids=input_ids.to(teacher_device),
+                    attention_mask=attention_mask.to(teacher_device),
+                ).logits.to(training_device)
             if student_logits.shape != teacher_logits.shape:
                 raise ValueError(
                     "Teacher and student output shapes differ; token-level KL "
@@ -72,8 +86,10 @@ def train(config_path: Path) -> None:
                 )
 
             per_token_kl = F.kl_div(
-                F.log_softmax(student_logits[:, :-1] / temperature, dim=-1),
-                F.softmax(teacher_logits[:, :-1] / temperature, dim=-1),
+                F.log_softmax(
+                    student_logits[:, :-1].float() / temperature, dim=-1
+                ),
+                F.softmax(teacher_logits[:, :-1].float() / temperature, dim=-1),
                 reduction="none",
             ).sum(dim=-1)
             loss = (

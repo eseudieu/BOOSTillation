@@ -1,0 +1,11 @@
+{
+  "teacher_config": "config/qwen/teacher.json",
+  "student_config": "config/qwen/student.json",
+  "data_path": "data/qwen/kl_pilot.jsonl",
+  "output_dir": "models/qwen/kl_pilot",
+  "epochs": 1,
+  "batch_size": 1,
+  "max_length": 256,
+  "learning_rate": 0.00002,
+  "temperature": 1.0
+}

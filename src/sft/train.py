@@ -24,8 +24,12 @@ def train(config_path: Path) -> None:
     dataloader = make_dataloader(config, tokenizer)
 
     training_device = device()
+    model_dtype = config.get("model_dtype")
+    if model_dtype not in (None, "auto"):
+        raise ValueError("model_dtype must be 'auto' when specified")
     model = AutoModelForCausalLM.from_pretrained(
-        student_config["model_name_or_path"]
+        student_config["model_name_or_path"],
+        **({"torch_dtype": model_dtype} if model_dtype else {}),
     ).to(training_device)
     model.config.pad_token_id = tokenizer.pad_token_id
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"])
