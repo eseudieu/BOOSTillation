@@ -1,5 +1,4 @@
 {
-  "teacher_config": "config/teacher.json",
   "student_config": "config/student.json",
   "data_path": "data/train.jsonl",
   "output_dir": "models/sft",

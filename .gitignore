@@ -8,6 +8,8 @@ models/student/*
 models/sft/*
 models/kl/*
 models/boost/*
+models/qwen/
+models/llama/
 results/*
 !models/teacher/.gitkeep
 !models/student/.gitkeep

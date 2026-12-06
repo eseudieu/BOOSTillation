@@ -1,0 +1,9 @@
+{
+  "student_config": "config/qwen/student.json",
+  "data_path": "data/train.jsonl",
+  "output_dir": "models/qwen/sft",
+  "epochs": 1,
+  "batch_size": 2,
+  "max_length": 512,
+  "learning_rate": 0.00002
+}
