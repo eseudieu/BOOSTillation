@@ -10,6 +10,21 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def chat_tokens(
+    tokenizer: Any, messages: list[dict[str, str]], *, add_generation_prompt: bool
+) -> list[int]:
+    token_ids = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=add_generation_prompt,
+    )
+    if isinstance(token_ids, torch.Tensor):
+        token_ids = token_ids.detach().cpu().tolist()
+    if token_ids and isinstance(token_ids[0], list):
+        token_ids = token_ids[0]
+    return [int(token_id) for token_id in token_ids]
+
+
 class CompletionDataset(Dataset[dict[str, Any]]):
     def __init__(self, path: Path) -> None:
         if not path.is_file():

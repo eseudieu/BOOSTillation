@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import transformers
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -27,7 +28,7 @@ from src.boost.tests import (
     make_word_start_or_punctuation_test,
 )
 from src.boost.train import BOOSTedModel
-from src.common import ROOT, device, load_config
+from src.common import ROOT, chat_tokens as _chat_tokens, device, load_config
 from src.metrics.distinguishability.discriminator import (
     DEFAULT_DISCRIMINATOR_MODELS,
     DEFAULT_DISCRIMINATOR_SEEDS,
@@ -196,21 +197,6 @@ def _messages_text(messages: list[dict[str, str]]) -> str:
     return "\n".join(f"{message['role']}: {message['content']}" for message in messages)
 
 
-def _chat_tokens(
-    tokenizer: Any, messages: list[dict[str, str]], *, add_generation_prompt: bool
-) -> list[int]:
-    token_ids = tokenizer.apply_chat_template(
-        messages,
-        tokenize=True,
-        add_generation_prompt=add_generation_prompt,
-    )
-    if isinstance(token_ids, torch.Tensor):
-        token_ids = token_ids.detach().cpu().tolist()
-    if token_ids and isinstance(token_ids[0], list):
-        token_ids = token_ids[0]
-    return [int(token_id) for token_id in token_ids]
-
-
 def _prepare_training_records(
     records: list[dict[str, Any]], tokenizer: Any, max_prompt_length: int
 ) -> tuple[list[dict[str, Any]], list[list[int]], list[list[int]]]:
@@ -299,6 +285,106 @@ def _next_token_distributions(
             distributions.append(torch.softmax(logits[0].float(), dim=-1).cpu())
             if index % 100 == 0:
                 logger.info("Computed next-token distributions for %d/%d prefixes", index, len(prefixes))
+    return distributions
+
+
+def _load_augmented_prefix_groups(
+    path: Path,
+    records: list[dict[str, Any]],
+    prompt_prefixes: list[list[int]],
+    completion_sequences: list[list[int]],
+    *,
+    k: int,
+    eos_token_id: int,
+) -> list[list[list[int]]]:
+    groups_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in _read_jsonl(path):
+        source_id = row.get("source_id")
+        if not isinstance(source_id, str):
+            raise ValueError(f"Invalid source_id in {path}.")
+        groups_by_id.setdefault(source_id, []).append(row)
+
+    groups = []
+    for record, prompt, completion in zip(
+        records, prompt_prefixes, completion_sequences, strict=True
+    ):
+        source_id = record["id"]
+        rows = groups_by_id.get(source_id, [])
+        if len(rows) != k + 1:
+            raise ValueError(f"{path}: expected {k + 1} prefixes for {source_id}.")
+        try:
+            eos_offset = completion.index(eos_token_id)
+        except ValueError as error:
+            raise ValueError(f"{source_id} has no end-of-response token.") from error
+        offsets = [row.get("teacher_prefix_length") for row in rows]
+        if any(not isinstance(offset, int) or isinstance(offset, bool) for offset in offsets):
+            raise ValueError(f"{path}: invalid prefix offsets for {source_id}.")
+        if len(set(offsets)) != k + 1 or 0 not in offsets:
+            raise ValueError(f"{path}: duplicate or missing offsets for {source_id}.")
+        group = []
+        for row in sorted(rows, key=lambda value: value["teacher_prefix_length"]):
+            offset = row["teacher_prefix_length"]
+            if not 0 <= offset <= eos_offset:
+                raise ValueError(f"{path}: invalid prefix offset for {source_id}.")
+            prefix = prompt + completion[:offset]
+            if (
+                row.get("input_ids") != prefix
+                or row.get("target_token_id") != completion[offset]
+            ):
+                raise ValueError(
+                    f"{path}: prefix or target no longer matches source {source_id}."
+                )
+            group.append(prefix)
+        groups.append(group)
+    return groups
+
+
+def _grouped_next_token_distributions(
+    model: Any,
+    groups: list[list[list[int]]],
+    logger: logging.Logger,
+) -> list[torch.Tensor]:
+    model_device = next(model.parameters()).device
+    parameters = inspect.signature(model.forward).parameters
+    distributions = []
+    model.eval()
+    with torch.inference_mode():
+        for index, group in enumerate(groups, start=1):
+            if not group or any(not prefix for prefix in group):
+                raise ValueError("Each prefix group must contain non-empty prefixes.")
+            longest = max(group, key=len)
+            if any(longest[: len(prefix)] != prefix for prefix in group):
+                raise ValueError("Grouped prefixes must share the same token sequence.")
+            positions = torch.tensor(
+                [len(prefix) - 1 for prefix in group],
+                dtype=torch.long,
+                device=model_device,
+            )
+            input_ids = torch.tensor(
+                longest, dtype=torch.long, device=model_device
+            ).unsqueeze(0)
+            kwargs: dict[str, Any] = {}
+            if "logits_to_keep" in parameters:
+                kwargs["logits_to_keep"] = positions
+            if "use_cache" in parameters:
+                kwargs["use_cache"] = False
+            logits = model(
+                input_ids=input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                **kwargs,
+            ).logits
+            if "logits_to_keep" not in kwargs:
+                logits = logits.index_select(1, positions)
+            if logits.shape[1] != len(group):
+                raise RuntimeError("Model did not return one logit row per prefix.")
+            probabilities = torch.softmax(logits[0].float(), dim=-1).cpu()
+            distributions.extend(probabilities.unbind(0))
+            if index % 100 == 0:
+                logger.info(
+                    "Computed grouped next-token distributions for %d/%d records",
+                    index,
+                    len(groups),
+                )
     return distributions
 
 
@@ -801,6 +887,7 @@ def _response_pairs(records: list[dict[str, Any]]) -> list[ResponsePair]:
             prompt=record["prompt"],
             teacher_response=record["teacher_response"],
             student_response=record["student_response"],
+            source_id=record.get("source_id"),
         )
         for record in records
     ]
@@ -815,7 +902,56 @@ def _evaluate_split(
     discriminator_models: tuple[str, ...],
     seeds: tuple[int, ...],
     device_name: torch.device,
+    include_discriminator: bool = True,
+    cache_path: Path | None = None,
+    cache_read_path: Path | None = None,
 ) -> dict[str, Any]:
+    signature_data = {
+        "records": records,
+        "discriminator_models": discriminator_models,
+        "seeds": seeds,
+        "include_discriminator": include_discriminator,
+        "device": str(device_name),
+        "torch_version": torch.__version__,
+        "transformers_version": transformers.__version__,
+        "evaluation_source_hash": hashlib.sha256(
+            b"".join(
+                (ROOT / path).read_bytes()
+                for path in (
+                    "src/metrics/evaluate.py",
+                    "src/metrics/loss/response.py",
+                    "src/metrics/distinguishability/discriminator.py",
+                    "src/metrics/types.py",
+                )
+            )
+        ).hexdigest(),
+    }
+    signature = hashlib.sha256(
+        json.dumps(signature_data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cache_path is not None:
+        cache_path = cache_path.with_name(f"{cache_path.stem}_{signature}.json")
+    if cache_read_path is not None:
+        cache_read_path = cache_read_path.with_name(
+            f"{cache_read_path.stem}_{signature}.json"
+        )
+    for candidate in dict.fromkeys((cache_path, cache_read_path)):
+        if candidate is None or not candidate.is_file():
+            continue
+        try:
+            cached = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            logger.warning("Cannot read cached baseline metrics %s: %s", candidate, error)
+        else:
+            if (
+                isinstance(cached, dict)
+                and cached.get("signature") == signature
+                and isinstance(cached.get("metrics"), dict)
+            ):
+                logger.info("Reusing cached %s/%s metrics.", split_name, model_state)
+                if cache_path is not None and candidate != cache_path:
+                    cache_path.write_text(json.dumps(cached, indent=2) + "\n", encoding="utf-8")
+                return cached["metrics"]
     logger.info(
         "Evaluating %s/%s on %d prompts (discriminators=%s, seeds=%s)",
         split_name,
@@ -824,12 +960,20 @@ def _evaluate_split(
         discriminator_models,
         seeds,
     )
+    if not include_discriminator:
+        logger.info("Discriminator evaluation is disabled for this run.")
     metrics = evaluate(
         _response_pairs(records),
         discriminator_models=discriminator_models,
         seeds=seeds,
         device=device_name,
+        include_discriminator=include_discriminator,
     )
+    if cache_path is not None:
+        cache_path.write_text(
+            json.dumps({"signature": signature, "metrics": metrics}, indent=2) + "\n",
+            encoding="utf-8",
+        )
     logger.info(
         "%s/%s metrics:\n%s",
         split_name,
@@ -885,6 +1029,9 @@ def _format_presentation_summary(
                 f"  {label}: {baseline_value:.4f} -> {boosted_value:.4f} "
                 f"(change {boosted_value - baseline_value:+.4f})"
             )
+        if baseline["discriminator"] is None or boosted["discriminator"] is None:
+            lines.append("  discriminator: not measured")
+            continue
         for key, label in (
             ("mean_accuracy", "discriminator accuracy"),
             ("mean_auc", "discriminator AUC"),
@@ -909,21 +1056,36 @@ def _load_teacher_test_references(
     max_new_tokens: int,
     batch_size: int,
     logger: logging.Logger,
+    baseline_output_root: Path | None = None,
 ) -> list[str]:
     test_ids = [str(record["id"]) for record in test_records]
     cached: dict[str, str] = {}
-    cached_paths = (
+    cached_paths = [
         ROOT / "results" / "teacher_similarity" / family / "teacher_reference.jsonl",
-        output_root / "teacher_references" / f"{family}_test.jsonl",
-    )
+    ]
+    if baseline_output_root is not None:
+        cached_paths.append(
+            baseline_output_root / "teacher_references" / f"{family}_test.jsonl"
+        )
+    cached_paths.append(output_root / "teacher_references" / f"{family}_test.jsonl")
+    messages_by_id = {str(record["id"]): record["messages"] for record in test_records}
     for cached_path in cached_paths:
         if cached_path.is_file():
             for record in _read_jsonl(cached_path):
                 response = record.get("completion")
-                if isinstance(response, str):
-                    cached[str(record.get("id"))] = response
+                identifier = str(record.get("id"))
+                if (
+                    isinstance(response, str)
+                    and identifier in messages_by_id
+                    and record.get("messages") == messages_by_id[identifier]
+                ):
+                    cached[identifier] = response
     if all(identifier in cached for identifier in test_ids):
-        logger.info("Using existing teacher references from %s", cached_path)
+        logger.warning(
+            "Reusing %d teacher references after prompt validation; "
+            "their generation settings are unverified.",
+            len(test_ids),
+        )
         responses = [cached[identifier] for identifier in test_ids]
     else:
         logger.info("Generating teacher references for %d test prompts", len(test_records))
@@ -977,6 +1139,9 @@ def _run_combination(
     seeds: tuple[int, ...],
     regenerate_nonboosted: bool,
     distribution_examples: dict[str, list[dict[str, Any]]] | None,
+    boost_prefix_groups: list[list[list[int]]] | None,
+    skip_discriminators: bool,
+    baseline_output_root: Path | None,
 ) -> dict[str, Any]:
     logger.info(
         "Starting %s/%s with %d BOOST prefixes, %d training records, and %d test prompts",
@@ -1026,8 +1191,16 @@ def _run_combination(
             baseline_test_prompts, test_teacher_responses
         ),
     }
-    manifest_path = artifact_dir / "baseline_manifest.json"
+    baseline_source_dir = (
+        baseline_output_root / family / technique
+        if baseline_output_root is not None
+        else artifact_dir
+    )
+    if baseline_output_root is not None and not baseline_source_dir.is_dir():
+        raise FileNotFoundError(f"Baseline source directory does not exist: {baseline_source_dir}")
+    manifest_path = baseline_source_dir / "baseline_manifest.json"
     manifest_matches = False
+    unverified_legacy = False
     if regenerate_nonboosted:
         logger.info("Regenerating non-BOOST responses as requested.")
     elif manifest_path.is_file():
@@ -1040,14 +1213,16 @@ def _run_combination(
                 error,
             )
         else:
+            if isinstance(saved_manifest, dict):
+                unverified_legacy = saved_manifest.pop("unverified_legacy", False) is True
             manifest_matches = saved_manifest == baseline_manifest
             if not manifest_matches:
                 logger.info(
                     "Baseline cache metadata changed; regenerating non-BOOST responses."
                 )
 
-    baseline_train_path = artifact_dir / "train_nonboosted.jsonl"
-    baseline_test_path = artifact_dir / "test_nonboosted.jsonl"
+    baseline_train_path = baseline_source_dir / "train_nonboosted.jsonl"
+    baseline_test_path = baseline_source_dir / "test_nonboosted.jsonl"
     if regenerate_nonboosted or (manifest_path.is_file() and not manifest_matches):
         baseline_train = None
         baseline_test = None
@@ -1064,9 +1239,10 @@ def _run_combination(
             test_teacher_responses,
             logger,
         )
-        if not manifest_path.is_file() and (
+        if (not manifest_path.is_file() or unverified_legacy) and (
             baseline_train is not None or baseline_test is not None
         ):
+            unverified_legacy = True
             logger.warning(
                 "Reusing legacy non-BOOST responses after input validation; "
                 "generation settings are unverified. Use --regenerate-nonboosted "
@@ -1108,24 +1284,32 @@ def _run_combination(
     baseline_test_records = _pair_records(
         baseline_test_prompts, test_teacher_responses, baseline_test
     )
-    if baseline_train_generated:
-        _write_jsonl(baseline_train_path, baseline_train_records)
-    if baseline_test_generated:
-        _write_jsonl(baseline_test_path, baseline_test_records)
-    manifest_path.write_text(
-        json.dumps(baseline_manifest, indent=2) + "\n",
+    if baseline_train_generated or baseline_source_dir != artifact_dir:
+        _write_jsonl(artifact_dir / "train_nonboosted.jsonl", baseline_train_records)
+    if baseline_test_generated or baseline_source_dir != artifact_dir:
+        _write_jsonl(artifact_dir / "test_nonboosted.jsonl", baseline_test_records)
+    if baseline_train_generated and baseline_test_generated:
+        unverified_legacy = False
+    (artifact_dir / "baseline_manifest.json").write_text(
+        json.dumps(
+            {**baseline_manifest, "unverified_legacy": True}
+            if unverified_legacy
+            else baseline_manifest,
+            indent=2,
+        ) + "\n",
         encoding="utf-8",
     )
 
     logger.info("Computing %d student target distributions", len(train_prefixes))
-    student_distributions = _next_token_distributions(
-        model,
-        train_prefixes,
-        logger,
+    student_distributions = (
+        _grouped_next_token_distributions(model, boost_prefix_groups, logger)
+        if boost_prefix_groups is not None
+        else _next_token_distributions(model, train_prefixes, logger)
     )
     boost_data = []
     for prefix, student_probability, teacher_probability in zip(
-        train_prefixes, student_distributions, teacher_distributions_by_family[family]
+        train_prefixes, student_distributions, teacher_distributions_by_family[family],
+        strict=True,
     ):
         prefix_tensor = torch.tensor(prefix, dtype=torch.long).unsqueeze(0)
         boost_data.append(
@@ -1352,6 +1536,9 @@ def _run_combination(
             discriminator_models=discriminator_models,
             seeds=seeds,
             device_name=training_device,
+            include_discriminator=not skip_discriminators,
+            cache_path=artifact_dir / "train_nonboosted_metrics_cache.json",
+            cache_read_path=baseline_source_dir / "train_nonboosted_metrics_cache.json",
         ),
         "train_boosted": _evaluate_split(
             logger,
@@ -1361,6 +1548,7 @@ def _run_combination(
             discriminator_models=discriminator_models,
             seeds=seeds,
             device_name=training_device,
+            include_discriminator=not skip_discriminators,
         ),
         "test_nonboosted": _evaluate_split(
             logger,
@@ -1370,6 +1558,9 @@ def _run_combination(
             discriminator_models=discriminator_models,
             seeds=seeds,
             device_name=training_device,
+            include_discriminator=not skip_discriminators,
+            cache_path=artifact_dir / "test_nonboosted_metrics_cache.json",
+            cache_read_path=baseline_source_dir / "test_nonboosted_metrics_cache.json",
         ),
         "test_boosted": _evaluate_split(
             logger,
@@ -1379,6 +1570,7 @@ def _run_combination(
             discriminator_models=discriminator_models,
             seeds=seeds,
             device_name=training_device,
+            include_discriminator=not skip_discriminators,
         ),
     }
     (artifact_dir / "metrics.json").write_text(
@@ -1413,6 +1605,21 @@ def _run_family(
         tokenizer,
         args.max_prompt_length,
     )
+    boost_prefix_groups = None
+    if args.boost_prefix_k is not None:
+        if tokenizer.eos_token_id is None:
+            raise ValueError(f"{family} tokenizer must define EOS for augmented prefixes.")
+        boost_prefix_groups = _load_augmented_prefix_groups(
+            ROOT / "data" / family / f"boost_prefixes_k{args.boost_prefix_k}.jsonl",
+            train_records,
+            train_prefixes,
+            train_sequences,
+            k=args.boost_prefix_k,
+            eos_token_id=tokenizer.eos_token_id,
+        )
+        train_prefixes = [
+            prefix for group in boost_prefix_groups for prefix in group
+        ]
     test_prefixes = _prompt_token_sequences(
         test_records,
         tokenizer,
@@ -1449,6 +1656,7 @@ def _run_family(
         max_new_tokens=args.max_new_tokens,
         batch_size=args.generation_batch_size,
         logger=logger,
+        baseline_output_root=args.baseline_output_dir,
     )
     distribution_examples = None
     if args.save_token_distributions:
@@ -1529,10 +1737,10 @@ def _run_family(
                 batch_size=args.generation_batch_size,
                 logger=logger,
             )
-    teacher_distributions_by_family[family] = _next_token_distributions(
-        teacher,
-        train_prefixes,
-        logger,
+    teacher_distributions_by_family[family] = (
+        _grouped_next_token_distributions(teacher, boost_prefix_groups, logger)
+        if boost_prefix_groups is not None
+        else _next_token_distributions(teacher, train_prefixes, logger)
     )
     del teacher
     if training_device.type == "mps":
@@ -1595,6 +1803,9 @@ def _run_family(
             seeds=tuple(args.seeds),
             regenerate_nonboosted=args.regenerate_nonboosted,
             distribution_examples=distribution_examples,
+            boost_prefix_groups=boost_prefix_groups,
+            skip_discriminators=args.skip_discriminators,
+            baseline_output_root=args.baseline_output_dir,
         )
     (output_root / family / "summary.json").write_text(
         json.dumps(family_metrics, indent=2) + "\n", encoding="utf-8"
@@ -1620,6 +1831,11 @@ def main() -> None:
     parser.add_argument("--train-limit", type=int, default=1000)
     parser.add_argument("--test-limit", type=int, default=200)
     parser.add_argument(
+        "--boost-prefix-k",
+        type=int,
+        help="Use prepared K-augmented BOOST prefixes for each training record.",
+    )
+    parser.add_argument(
         "--disable-cbow",
         action="store_true",
         help="Exclude the CBOW next-token test from BOOST.",
@@ -1640,6 +1856,16 @@ def main() -> None:
         help="Regenerate cached non-BOOST train and test responses.",
     )
     parser.add_argument(
+        "--baseline-output-dir",
+        type=Path,
+        help="Read non-BOOST responses from a separate experiment output directory.",
+    )
+    parser.add_argument(
+        "--skip-discriminators",
+        action="store_true",
+        help="Skip discriminator training and mark discriminator metrics as unmeasured.",
+    )
+    parser.add_argument(
         "--save-token-distributions",
         action="store_true",
         help=(
@@ -1655,6 +1881,8 @@ def main() -> None:
         default=ROOT / "results" / "full_boost_evaluation",
     )
     args = parser.parse_args()
+    if args.boost_prefix_k is not None and args.boost_prefix_k < 1:
+        parser.error("--boost-prefix-k must be positive")
     if min(
         args.train_limit,
         args.test_limit,
@@ -1665,6 +1893,8 @@ def main() -> None:
     ) < 1:
         parser.error("limits and lengths must be positive integers")
     args.output_dir = args.output_dir.resolve()
+    if args.baseline_output_dir is not None:
+        args.baseline_output_dir = args.baseline_output_dir.resolve()
     training_device = device()
     all_metrics: dict[tuple[str, str], dict[str, Any]] = {}
     for family in args.families:

@@ -101,8 +101,8 @@ project's existing `completion` field as the teacher response and
 - Mean case-insensitive unigram F1 as lexical overlap.
 - Prompt-response discriminator accuracy, empirical advantage (`accuracy -
   0.5`), and ROC AUC. By default, the discriminator uses DistilBERT and
-  RoBERTa with three seeds; all responses for a prompt stay in the same
-  80/20 train/test split.
+  RoBERTa with three seeds; records sharing `source_id` (or, when absent, a
+  prompt) stay in the same 80/20 train/test split.
 
 The paper names response-length ratio and lexical overlap without specifying
 their tokenization or aggregation formulas. This implementation uses Unicode
@@ -110,6 +110,45 @@ word tokens, averages per-prompt length ratios and unigram F1 scores, and
 labels teacher responses 0 and student responses 1. The required encoder and
 discriminator weights are downloaded from Hugging Face on first use and cached
 locally.
+
+### Pre-BOOST evaluation on augmented prefixes
+
+Run all four students on the 6,000 prepared training prefixes and 200 test
+prompts per family, without running BOOST or saving distributions:
+
+```bash
+python -m src.metrics.run_baseline_evaluation \
+  --output-dir results/baseline_evaluation
+```
+
+The command uses the K=5 prefix files, the SFT/KL checkpoints, training and
+test data, and the saved test references in
+`results/full_boost_evaluation/all_combinations_full/teacher_references/`.
+These artifacts are ignored by Git and must be copied to the GPU machine.
+Use `--teacher-reference-dir` if the reference files are elsewhere. No teacher
+model is loaded. Each student generates from the exact stored token prefix;
+the teacher response is the remaining suffix of the saved completion. Test
+references are checked against prompt IDs and messages, but their original
+generation settings were not recorded.
+
+Reports and resumable response files are written to
+`results/baseline_evaluation/<family>/<technique>/<train|test>/`. Re-running
+with matching inputs and settings resumes generation and reuses cached metrics.
+If generation inputs or settings change, choose a new output directory.
+The discriminator receives the decoded prefix as context and keeps the six
+variants of each training source in one partition. Defaults use both
+discriminator models and all three seeds; `--discriminator-models` and
+`--seeds` can select smaller development runs.
+
+The saved teacher completions were capped at 128 tokens, so their suffixes can
+be short or empty, particularly near the end. Such cases affect interpretation:
+the embedding and discriminator still see the empty text, and it may make
+classification artificially easy. All pairs contribute to cosine, unigram F1,
+and discriminator metrics. Length ratio is undefined for teacher text without
+word tokens; the report excludes those pairs from that metric and includes
+`response_length_ratio_num_pairs` and `response_length_ratio_excluded_pairs`.
+The K=5 files currently contain 51 such Qwen and 55 such Llama training
+references.
 
 ### BOOST resource overhead
 
@@ -150,7 +189,26 @@ four separate logs and their JSON reports are written under
 `results/full_boost_evaluation/`.
 Existing non-BOOST response files are reused when their input records,
 checkpoint files, and generation settings match. Use `--regenerate-nonboosted`
-to force fresh baseline generations.
+to force fresh baseline generations. To preserve previous BOOST results while
+reusing their baseline responses, set `--baseline-output-dir` to the old
+experiment root and `--output-dir` to a new one. Legacy responses without
+generation metadata are reused with a warning and remain marked unverified.
+
+To train BOOST on the prepared original and teacher-augmented prefixes, add
+`--boost-prefix-k 5` after generating the prefix files as described in
+[data/README.md](data/README.md). Prefixes from the same teacher completion
+share a model forward pass. Without this option, BOOST continues to use one
+prompt prefix per training record.
+
+Non-BOOST evaluation metrics are cached separately by response contents and
+evaluation settings. Existing reports without cache metadata are not reused.
+For a quicker development run, `--skip-discriminators` skips the classifier
+training and explicitly reports discriminator metrics as unmeasured; the
+default still runs both models and all three seeds. Alternatively, use
+`--discriminator-models` and `--seeds` to select a smaller evaluation. These
+development results are not directly comparable to the full evaluation.
+To evaluate a saved response file later without rerunning BOOST or generation,
+use `python -m src.metrics.evaluate --input <response-file> --output <report>`.
 
 To also save full-vocabulary probabilities for teacher-forced completion tokens
 on both splits, add `--save-token-distributions`. Teacher arrays are shared per

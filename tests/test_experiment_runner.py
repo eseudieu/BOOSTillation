@@ -7,13 +7,18 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from src.metrics.run_full_experiment import (
     _apply_updates,
     _build_tests,
     _format_presentation_summary,
     _generate_responses,
+    _grouped_next_token_distributions,
+    _load_augmented_prefix_groups,
+    _next_token_distributions,
     _pair_records,
+    _evaluate_split,
     _read_cached_responses,
     _save_token_distributions,
     _select_records,
@@ -23,6 +28,85 @@ from src.metrics.run_full_experiment import (
 
 
 class ExperimentRunnerTests(unittest.TestCase):
+    def test_grouped_distributions_match_independent_prefix_forwards(self):
+        groups = [[[1, 2], [1, 2, 3], [1, 2, 3, 4]], [[5, 6], [5, 6, 7]]]
+        for config_type, model_type in (
+            (Qwen2Config, Qwen2ForCausalLM),
+            (LlamaConfig, LlamaForCausalLM),
+        ):
+            with self.subTest(model=model_type.__name__):
+                config = config_type(
+                    vocab_size=16,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                )
+                model = model_type(config).eval()
+                grouped = _grouped_next_token_distributions(model, groups, MagicMock())
+                independent = _next_token_distributions(
+                    model, [prefix for group in groups for prefix in group], MagicMock()
+                )
+                for actual, expected in zip(grouped, independent, strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    def test_augmented_prefix_groups_reject_stale_token_ids(self):
+        records = [{"id": "a"}]
+        rows = [
+            {"source_id": "a", "teacher_prefix_length": 0, "input_ids": [1], "target_token_id": 2},
+            {"source_id": "a", "teacher_prefix_length": 1, "input_ids": [1, 2], "target_token_id": 3},
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "prefixes.jsonl"
+            _write_jsonl(path, rows)
+            self.assertEqual(
+                _load_augmented_prefix_groups(
+                    path, records, [[1]], [[2, 3, 99]], k=1, eos_token_id=99
+                ),
+                [[[1], [1, 2]]],
+            )
+            rows[1]["input_ids"] = [1, 9]
+            _write_jsonl(path, rows)
+            with self.assertRaisesRegex(ValueError, "no longer matches"):
+                _load_augmented_prefix_groups(
+                    path, records, [[1]], [[2, 3, 99]], k=1, eos_token_id=99
+                )
+
+    def test_baseline_metrics_cache_checks_inputs_and_evaluation_settings(self):
+        records = [{"prompt": "p", "teacher_response": "t", "student_response": "s"}]
+        with TemporaryDirectory() as directory, patch(
+            "src.metrics.run_full_experiment.evaluate", return_value={"num_pairs": 1}
+        ) as evaluate:
+            path = Path(directory) / "baseline.json"
+            kwargs = {
+                "discriminator_models": ("model",),
+                "seeds": (42,),
+                "device_name": torch.device("cpu"),
+                "cache_path": path,
+            }
+            for _ in range(2):
+                _evaluate_split(MagicMock(), records, "train", "nonboosted", **kwargs)
+            self.assertEqual(evaluate.call_count, 1)
+            external_kwargs = {
+                **kwargs,
+                "cache_path": Path(directory) / "new_baseline.json",
+                "cache_read_path": path,
+            }
+            _evaluate_split(
+                MagicMock(), records, "train", "nonboosted", **external_kwargs
+            )
+            self.assertEqual(evaluate.call_count, 1)
+            self.assertEqual(len(list(Path(directory).glob("new_baseline_*.json"))), 1)
+            _evaluate_split(
+                MagicMock(), records, "train", "nonboosted",
+                include_discriminator=False, **kwargs
+            )
+            self.assertEqual(evaluate.call_count, 2)
+            changed = [{**records[0], "student_response": "changed"}]
+            _evaluate_split(MagicMock(), changed, "train", "nonboosted", **kwargs)
+            self.assertEqual(evaluate.call_count, 3)
+
     def test_select_records_is_deterministic_and_enforces_available_count(self):
         records = [{"id": index} for index in range(10)]
 
@@ -300,6 +384,13 @@ class ExperimentRunnerTests(unittest.TestCase):
         self.assertIn("HELD-OUT TEST (nonboosted -> boosted)", summary)
         self.assertIn("embedding cosine: 0.8000 -> 0.8200 (change +0.0200)", summary)
         self.assertIn("discriminator AUC: 0.6000 -> 0.5200", summary)
+
+        for key in ("train_nonboosted", "train_boosted", "test_nonboosted", "test_boosted"):
+            metrics[key] = {**metrics[key], "discriminator": None}
+        self.assertIn(
+            "discriminator: not measured",
+            _format_presentation_summary("qwen", "sft", metrics),
+        )
 
 
 if __name__ == "__main__":

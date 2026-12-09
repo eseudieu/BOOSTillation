@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -26,6 +27,7 @@ from src.metrics.time.model import (
     run_boost_with_timing,
 )
 from src.metrics.types import ResponsePair, load_response_pairs
+from src.metrics.evaluate import evaluate
 
 
 class ResponseMetricTests(unittest.TestCase):
@@ -80,6 +82,35 @@ class ResponseMetricTests(unittest.TestCase):
         self.assertEqual(pairs[0].teacher_response, "teacher answer")
         self.assertEqual(pairs[0].student_response, "student answer")
 
+    def test_empty_reference_is_loaded_and_excluded_only_from_length_ratio(self):
+        records = [
+            {"prompt": "p1", "source_id": "source", "teacher_response": "", "student_response": "x"},
+            {"prompt": "p2", "source_id": "source", "teacher_response": "two words", "student_response": "one"},
+            {"prompt": "p3", "teacher_response": "!", "student_response": ""},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pairs.jsonl"
+            path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            pairs = load_response_pairs(path)
+        with patch("src.metrics.evaluate.mean_sentence_embedding_cosine_similarity", return_value=0.5) as cosine:
+            report = evaluate(pairs, include_discriminator=False)
+        self.assertEqual(len(cosine.call_args.args[0]), 3)
+        self.assertEqual(pairs[0].source_id, "source")
+        self.assertEqual(report["num_pairs"], 3)
+        self.assertEqual(report["response_length_ratio_student_over_teacher"], 0.5)
+        self.assertEqual(report["response_length_ratio_num_pairs"], 1)
+        self.assertEqual(report["response_length_ratio_excluded_pairs"], 2)
+
+    def test_all_wordless_references_produce_null_ratio_and_keep_discriminator_pairs(self):
+        pairs = [ResponsePair("p", "", "answer")]
+        with patch("src.metrics.evaluate.mean_sentence_embedding_cosine_similarity", return_value=0.0), patch(
+            "src.metrics.evaluate.evaluate_discriminator_runs", return_value={"mean_accuracy": 0.5}
+        ) as discriminator:
+            report = evaluate(pairs)
+        self.assertIsNone(report["response_length_ratio_student_over_teacher"])
+        self.assertEqual(report["response_length_ratio_excluded_pairs"], 1)
+        self.assertEqual(discriminator.call_args.args[0], pairs)
+
 
 class DiscriminatorMetricTests(unittest.TestCase):
     def test_auc_handles_ordering_and_tied_scores(self):
@@ -106,6 +137,18 @@ class DiscriminatorMetricTests(unittest.TestCase):
         self.assertFalse(train & test)
         self.assertEqual(train | test, {pair.prompt for pair in pairs})
         self.assertEqual(len(test), 2)
+
+    def test_source_groups_keep_augmented_prefixes_together(self):
+        pairs = [
+            ResponsePair(f"context-{source}-{offset}", "teacher", "student", f"source-{source}")
+            for source in range(10) for offset in range(6)
+        ]
+        train, test = _split_by_prompt(pairs, test_fraction=0.2, seed=42)
+        self.assertFalse(train & test)
+        self.assertEqual(len(test), 2)
+        for source in range(10):
+            memberships = [pair.source_id in test for pair in pairs if pair.source_id == f"source-{source}"]
+            self.assertEqual(len(set(memberships)), 1)
 
 
 class ModelResourceMetricTests(unittest.TestCase):

@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from src.common import make_dataloader
+from src.data.prepare_boost_prefixes import augment_prefixes
 from src.data.prepare_ultrachat import collect_unique_prompts, prompt_messages
 
 
@@ -22,6 +23,54 @@ class CharacterTokenizer:
 
 
 class ConversationDataTests(unittest.TestCase):
+    def test_boost_prefixes_are_sampled_without_replacement_and_aligned(self):
+        class Tokenizer:
+            eos_token_id = 99
+
+            def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+                if add_generation_prompt:
+                    return [10, 11, 12]
+                return [10, 11, 12, 20, 21, 22, 23, 24, 25, 99, 98]
+
+        records = [
+            {
+                "id": "sample",
+                "messages": [{"role": "user", "content": "question"}],
+                "completion": "answer",
+            }
+        ]
+        kwargs = {"k": 5, "seed": 42, "max_prompt_length": 2}
+        prefixes = augment_prefixes(records, Tokenizer(), **kwargs)
+
+        self.assertEqual(prefixes, augment_prefixes(records, Tokenizer(), **kwargs))
+        self.assertEqual(len(prefixes), 6)
+        offsets = [entry["teacher_prefix_length"] for entry in prefixes]
+        self.assertEqual(offsets[0], 0)
+        self.assertEqual(len(set(offsets)), 6)
+        completion = [20, 21, 22, 23, 24, 25, 99]
+        for entry in prefixes:
+            offset = entry["teacher_prefix_length"]
+            self.assertEqual(entry["source_id"], "sample")
+            self.assertEqual(entry["input_ids"], [11, 12] + completion[:offset])
+            self.assertEqual(entry["target_token_id"], completion[offset])
+            self.assertNotIn(99, entry["input_ids"])
+
+    def test_boost_prefixes_reject_too_short_completions(self):
+        class Tokenizer:
+            eos_token_id = 99
+
+            def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+                return [1] if add_generation_prompt else [1, 2, 99]
+
+        with self.assertRaisesRegex(ValueError, "cannot sample 2"):
+            augment_prefixes(
+                [{"id": "short", "messages": [{}], "completion": "x"}],
+                Tokenizer(),
+                k=2,
+                seed=42,
+                max_prompt_length=384,
+            )
+
     def test_prompt_selection_deduplicates_content_across_splits(self):
         seen_ids = set()
         seen_fingerprints = set()

@@ -75,7 +75,7 @@ def _split_by_prompt(
 ) -> tuple[set[str], set[str]]:
     if not 0 < test_fraction < 1:
         raise ValueError("test_fraction must be between 0 and 1.")
-    prompts = list(dict.fromkeys(pair.prompt for pair in pairs))
+    prompts = list(dict.fromkeys(pair.source_id or pair.prompt for pair in pairs))
     if len(prompts) < 2:
         raise ValueError("At least two distinct prompts are required.")
     random.Random(seed).shuffle(prompts)
@@ -98,7 +98,7 @@ def evaluate_discriminator(
     """Train and evaluate a prompt-response teacher/student discriminator.
 
     Teacher responses receive label 0 and student responses label 1. All
-    responses for a given prompt are kept in the same train/test partition.
+    Responses sharing a source ID (or, without one, a prompt) stay together.
     """
     if not pairs:
         raise ValueError("At least one response pair is required.")
@@ -122,7 +122,7 @@ def evaluate_discriminator(
             prompt_texts.append(pair.prompt)
             response_texts.append(response)
             labels.append(label)
-            if pair.prompt in train_prompts:
+            if (pair.source_id or pair.prompt) in train_prompts:
                 train_indices.append(index)
             else:
                 test_indices.append(index)

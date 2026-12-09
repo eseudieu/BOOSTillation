@@ -9,6 +9,7 @@ class ResponsePair:
     prompt: str
     teacher_response: str
     student_response: str
+    source_id: str | None = None
 
 
 def _prompt_text(record: dict[str, Any], line_number: int) -> str:
@@ -62,20 +63,26 @@ def load_response_pairs(path: Path) -> list[ResponsePair]:
             student_response = record.get(
                 "student_response", record.get("student_completion")
             )
-            if not isinstance(teacher_response, str) or not teacher_response.strip():
+            if not isinstance(teacher_response, str):
                 raise ValueError(
-                    f"Line {line_number} must contain a non-empty "
+                    f"Line {line_number} must contain a "
                     "'teacher_response' string."
                 )
             if not isinstance(student_response, str):
                 raise ValueError(
                     f"Line {line_number} must contain a 'student_response' string."
                 )
+            source_id = record.get("source_id")
+            if source_id is not None and (
+                not isinstance(source_id, str) or not source_id
+            ):
+                raise ValueError(f"Line {line_number} has an invalid source_id.")
             pairs.append(
                 ResponsePair(
                     prompt=prompt,
                     teacher_response=teacher_response,
                     student_response=student_response,
+                    source_id=source_id,
                 )
             )
 

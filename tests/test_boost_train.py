@@ -4,11 +4,93 @@ from io import StringIO
 
 import torch
 
+from src.boost.tests.cbow import CBOWNextTokenModel, CBOWNextTokenTest
 from src.boost.train import BOOSTedModel
 from src.utils import project_to_simplex
 
 
 class BoostedModelTests(unittest.TestCase):
+    def test_shared_test_directions_preserve_distinct_values_after_mutation(self):
+        mask = torch.tensor([1.0, 0.0, 0.0])
+        model = BOOSTedModel(
+            p_0=lambda _: torch.tensor([0.3, 0.3, 0.4]),
+            dataloader=[None],
+            F=[lambda _: mask],
+            eps=0.1,
+            p_star=lambda _: torch.tensor([0.3, 0.3, 0.4]),
+        )
+        cache = {}
+        _, first = model._distribution_and_function_values(None, direction_cache=cache)
+        _, second = model._distribution_and_function_values(None, direction_cache=cache)
+        self.assertIs(first[0], second[0])
+
+        mask.copy_(torch.tensor([0.0, 1.0, 0.0]))
+        _, third = model._distribution_and_function_values(None, direction_cache=cache)
+        torch.testing.assert_close(first[0], torch.tensor([1.0, 0.0, 0.0]))
+        torch.testing.assert_close(third[0], torch.tensor([0.0, 1.0, 0.0]))
+
+    def test_sparse_cbow_updates_match_dense_updates(self):
+        cbow = CBOWNextTokenTest(
+            CBOWNextTokenModel(output_size=4, embedding_dim=2, hidden_dim=2),
+            top_k=2,
+            context_window=2,
+            device=torch.device("cpu"),
+        )
+        data = {"input_ids": torch.tensor([[1, 2]])}
+        model = BOOSTedModel(
+            p_0=lambda _: torch.tensor([0.4, 0.3, 0.2, 0.1]),
+            dataloader=[data],
+            F=[cbow],
+            eps=0.01,
+            p_star=lambda _: torch.full((4,), 0.25),
+        )
+        model.W = [(0, 0.1)]
+        dense, directions = model._distribution_and_function_values(data)
+        sparse, compressed = model._distribution_and_function_values(
+            data, direction_cache={}, sparse_cbow=True
+        )
+        torch.testing.assert_close(sparse, dense)
+        delta = torch.tensor([0.2, -0.3, 0.1, 0.0])
+        torch.testing.assert_close(
+            delta[compressed[0].indices].sum() * compressed[0].value,
+            torch.dot(delta, directions[0]),
+        )
+
+    def test_sparse_cbow_audit_matches_dense_reference_over_updates(self):
+        cbow = CBOWNextTokenTest(
+            CBOWNextTokenModel(output_size=4, embedding_dim=2, hidden_dim=2),
+            top_k=2,
+            context_window=2,
+            device=torch.device("cpu"),
+        )
+        data = {"input_ids": torch.tensor([[1, 2]])}
+        start = torch.tensor([0.4, 0.3, 0.2, 0.1])
+        target = torch.full((4,), 0.25)
+
+        class CaptureAudit(BOOSTedModel):
+            def AUDIT(self, advantages):
+                self.captured.append(advantages.clone())
+                return 0
+
+        model = CaptureAudit(
+            p_0=lambda _: start,
+            dataloader=[data],
+            F=[cbow],
+            eps=0.01,
+            p_star=lambda _: target,
+        )
+        model.captured = []
+        dense_direction = cbow(data)
+        dense_direction /= torch.linalg.vector_norm(dense_direction)
+        with self.assertRaisesRegex(RuntimeError, "did not converge"):
+            model.BOOST(max_updates=2)
+        scores = start.clone()
+        for advantages in model.captured:
+            expected = torch.dot(dense_direction, scores - target)
+            torch.testing.assert_close(advantages[0], expected)
+            step = -0.01 if expected > 0 else 0.01
+            scores = scores + step * dense_direction
+
     def test_reference_distribution_is_precomputed_once(self):
         batches = [
             {"x": torch.tensor([1.0, 2.0])},

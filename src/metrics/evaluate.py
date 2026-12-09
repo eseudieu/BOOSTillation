@@ -15,6 +15,7 @@ from src.metrics.loss.response import (
     mean_lexical_overlap,
     mean_response_length_ratio,
     mean_sentence_embedding_cosine_similarity,
+    _word_tokens,
 )
 from src.metrics.types import load_response_pairs
 
@@ -29,7 +30,9 @@ def evaluate(
     batch_size: int = 8,
     max_length: int = 512,
     device: torch.device | str | None = None,
+    include_discriminator: bool = True,
 ) -> dict[str, Any]:
+    length_pairs = [pair for pair in pairs if _word_tokens(pair.teacher_response)]
     return {
         "num_pairs": len(pairs),
         "sentence_embedding_cosine_similarity": {
@@ -42,18 +45,24 @@ def evaluate(
                 device=device,
             ),
         },
-        "response_length_ratio_student_over_teacher": mean_response_length_ratio(
-            pairs
+        "response_length_ratio_student_over_teacher": (
+            mean_response_length_ratio(length_pairs) if length_pairs else None
         ),
+        "response_length_ratio_num_pairs": len(length_pairs),
+        "response_length_ratio_excluded_pairs": len(pairs) - len(length_pairs),
         "lexical_overlap_unigram_f1": mean_lexical_overlap(pairs),
-        "discriminator": evaluate_discriminator_runs(
-            pairs,
-            model_names=discriminator_models,
-            seeds=seeds,
-            epochs=epochs,
-            batch_size=batch_size,
-            max_length=max_length,
-            device=device,
+        "discriminator": (
+            evaluate_discriminator_runs(
+                pairs,
+                model_names=discriminator_models,
+                seeds=seeds,
+                epochs=epochs,
+                batch_size=batch_size,
+                max_length=max_length,
+                device=device,
+            )
+            if include_discriminator
+            else None
         ),
     }
 
