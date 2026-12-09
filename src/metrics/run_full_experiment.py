@@ -968,6 +968,7 @@ def _evaluate_split(
         seeds=seeds,
         device=device_name,
         include_discriminator=include_discriminator,
+        progress_logger=logger,
     )
     if cache_path is not None:
         cache_path.write_text(

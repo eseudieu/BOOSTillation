@@ -1,4 +1,5 @@
 from collections import Counter
+import logging
 import re
 from collections.abc import Sequence
 
@@ -92,6 +93,7 @@ def mean_sentence_embedding_cosine_similarity(
     batch_size: int = 32,
     max_length: int = 512,
     device: torch.device | str | None = None,
+    progress_logger: logging.Logger | None = None,
 ) -> float:
     """Encode paired responses and return their mean cosine similarity.
 
@@ -104,12 +106,19 @@ def mean_sentence_embedding_cosine_similarity(
         raise ValueError("max_length must be a positive integer.")
 
     target_device = torch.device(device) if device is not None else default_device()
+    if progress_logger is not None:
+        progress_logger.info(
+            "Loading embedding model %s on %s for %d response pairs",
+            model_name, target_device, len(pairs),
+        )
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModel.from_pretrained(model_name).to(target_device)
     model.eval()
 
     teacher_embeddings: list[torch.Tensor] = []
     student_embeddings: list[torch.Tensor] = []
+    total_batches = (len(pairs) + batch_size - 1) // batch_size
+    progress_interval = max(1, (total_batches + 9) // 10)
     with torch.inference_mode():
         for start in range(0, len(pairs), batch_size):
             batch = pairs[start : start + batch_size]
@@ -131,6 +140,16 @@ def mean_sentence_embedding_cosine_similarity(
             )
             teacher_embeddings.extend(pooled[0::2].cpu().unbind())
             student_embeddings.extend(pooled[1::2].cpu().unbind())
+            batch_number = start // batch_size + 1
+            if progress_logger is not None and (
+                batch_number == 1
+                or batch_number == total_batches
+                or batch_number % progress_interval == 0
+            ):
+                progress_logger.info(
+                    "Embedding response pairs: %d/%d",
+                    min(start + len(batch), len(pairs)), len(pairs),
+                )
 
     return mean_cosine_similarity(
         torch.stack(teacher_embeddings), torch.stack(student_embeddings)

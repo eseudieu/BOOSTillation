@@ -2,13 +2,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from src.metrics.distinguishability.discriminator import (
     binary_auc,
     binary_classification_metrics,
+    evaluate_discriminator_runs,
     _split_by_prompt,
 )
 from src.metrics.loss.response import (
@@ -111,6 +112,15 @@ class ResponseMetricTests(unittest.TestCase):
         self.assertEqual(report["response_length_ratio_excluded_pairs"], 1)
         self.assertEqual(discriminator.call_args.args[0], pairs)
 
+    def test_evaluation_passes_progress_logger_to_both_metric_stages(self):
+        logger = MagicMock()
+        with patch("src.metrics.evaluate.mean_sentence_embedding_cosine_similarity", return_value=0.5) as cosine, patch(
+            "src.metrics.evaluate.evaluate_discriminator_runs", return_value={}
+        ) as discriminator:
+            evaluate([ResponsePair("p", "teacher", "student")], progress_logger=logger)
+        self.assertIs(cosine.call_args.kwargs["progress_logger"], logger)
+        self.assertIs(discriminator.call_args.kwargs["progress_logger"], logger)
+
 
 class DiscriminatorMetricTests(unittest.TestCase):
     def test_auc_handles_ordering_and_tied_scores(self):
@@ -149,6 +159,23 @@ class DiscriminatorMetricTests(unittest.TestCase):
         for source in range(10):
             memberships = [pair.source_id in test for pair in pairs if pair.source_id == f"source-{source}"]
             self.assertEqual(len(set(memberships)), 1)
+
+    def test_discriminator_run_progress_includes_each_model_and_seed(self):
+        logger = MagicMock()
+        metrics = {"accuracy": 0.6, "advantage": 0.1, "auc": 0.7}
+        with patch(
+            "src.metrics.distinguishability.discriminator.evaluate_discriminator",
+            return_value=metrics,
+        ) as run:
+            result = evaluate_discriminator_runs(
+                [ResponsePair("p", "teacher", "student")],
+                model_names=("one", "two"), seeds=(13, 42), progress_logger=logger,
+            )
+        self.assertEqual(len(result["runs"]), 4)
+        self.assertEqual(run.call_count, 4)
+        self.assertTrue(all(call.kwargs["progress_logger"] is logger for call in run.call_args_list))
+        starts = [call.args for call in logger.info.call_args_list if call.args[0].startswith("Starting")]
+        self.assertEqual([call[1:3] for call in starts], [(1, 4), (2, 4), (3, 4), (4, 4)])
 
 
 class ModelResourceMetricTests(unittest.TestCase):

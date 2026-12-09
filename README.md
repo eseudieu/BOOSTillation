@@ -134,6 +134,8 @@ generation settings were not recorded.
 Reports and resumable response files are written to
 `results/baseline_evaluation/<family>/<technique>/<train|test>/`. Re-running
 with matching inputs and settings resumes generation and reuses cached metrics.
+The terminal and per-student log files show response generation counts,
+embedding progress, and discriminator runs, epochs, and batches.
 If generation inputs or settings change, choose a new output directory.
 The discriminator receives the decoded prefix as context and keeps the six
 variants of each training source in one partition. Defaults use both

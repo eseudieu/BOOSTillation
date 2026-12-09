@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+import logging
 import math
 import random
 import statistics
@@ -94,10 +95,11 @@ def evaluate_discriminator(
     max_length: int = 512,
     test_fraction: float = 0.2,
     device: torch.device | str | None = None,
+    progress_logger: logging.Logger | None = None,
 ) -> dict[str, float]:
     """Train and evaluate a prompt-response teacher/student discriminator.
 
-    Teacher responses receive label 0 and student responses label 1. All
+    Teacher responses receive label 0 and student responses label 1.
     Responses sharing a source ID (or, without one, a prompt) stay together.
     """
     if not pairs:
@@ -127,6 +129,11 @@ def evaluate_discriminator(
             else:
                 test_indices.append(index)
 
+    if progress_logger is not None:
+        progress_logger.info(
+            "Discriminator %s seed %d: tokenizing %d train and %d test responses",
+            model_name, seed, len(train_indices), len(test_indices),
+        )
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     encoded = tokenizer(
         prompt_texts,
@@ -150,6 +157,8 @@ def evaluate_discriminator(
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
 
     torch.manual_seed(seed)
+    if progress_logger is not None:
+        progress_logger.info("Discriminator %s seed %d: loading model", model_name, seed)
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name, num_labels=2
     )
@@ -157,9 +166,10 @@ def evaluate_discriminator(
     model.to(target_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
-    for _ in range(epochs):
+    train_interval = max(1, (len(train_loader) + 9) // 10)
+    for epoch in range(epochs):
         model.train()
-        for batch in train_loader:
+        for batch_number, batch in enumerate(train_loader, start=1):
             inputs = {
                 name: tensor.to(target_device)
                 for name, tensor in zip(input_names, batch[:-1])
@@ -169,12 +179,22 @@ def evaluate_discriminator(
             output = model(**inputs, labels=batch_labels)
             output.loss.backward()
             optimizer.step()
+            if progress_logger is not None and (
+                batch_number == 1
+                or batch_number == len(train_loader)
+                or batch_number % train_interval == 0
+            ):
+                progress_logger.info(
+                    "Discriminator %s seed %d: epoch %d/%d, batch %d/%d",
+                    model_name, seed, epoch + 1, epochs, batch_number, len(train_loader),
+                )
 
     model.eval()
     actual_labels: list[int] = []
     positive_scores: list[float] = []
+    test_interval = max(1, (len(test_loader) + 9) // 10)
     with torch.inference_mode():
-        for batch in test_loader:
+        for batch_number, batch in enumerate(test_loader, start=1):
             inputs = {
                 name: tensor.to(target_device)
                 for name, tensor in zip(input_names, batch[:-1])
@@ -184,6 +204,15 @@ def evaluate_discriminator(
                 torch.softmax(logits.float(), dim=-1)[:, 1].cpu().tolist()
             )
             actual_labels.extend(batch[-1].tolist())
+            if progress_logger is not None and (
+                batch_number == 1
+                or batch_number == len(test_loader)
+                or batch_number % test_interval == 0
+            ):
+                progress_logger.info(
+                    "Discriminator %s seed %d: scoring batch %d/%d",
+                    model_name, seed, batch_number, len(test_loader),
+                )
     return binary_classification_metrics(actual_labels, positive_scores)
 
 
@@ -198,14 +227,20 @@ def evaluate_discriminator_runs(
     max_length: int = 512,
     test_fraction: float = 0.2,
     device: torch.device | str | None = None,
+    progress_logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
     if not model_names or not seeds:
         raise ValueError("At least one discriminator model and seed are required.")
-    runs = [
-        {
-            "model": model_name,
-            "seed": seed,
-            **evaluate_discriminator(
+    runs = []
+    total_runs = len(model_names) * len(seeds)
+    for model_name in model_names:
+        for seed in seeds:
+            if progress_logger is not None:
+                progress_logger.info(
+                    "Starting discriminator run %d/%d: %s, seed %d",
+                    len(runs) + 1, total_runs, model_name, seed,
+                )
+            metrics = evaluate_discriminator(
                 pairs,
                 model_name=model_name,
                 seed=seed,
@@ -215,11 +250,14 @@ def evaluate_discriminator_runs(
                 max_length=max_length,
                 test_fraction=test_fraction,
                 device=device,
-            ),
-        }
-        for model_name in model_names
-        for seed in seeds
-    ]
+                progress_logger=progress_logger,
+            )
+            runs.append({"model": model_name, "seed": seed, **metrics})
+            if progress_logger is not None:
+                progress_logger.info(
+                    "Finished discriminator run %d/%d: accuracy=%.4f, auc=%.4f",
+                    len(runs), total_runs, metrics["accuracy"], metrics["auc"],
+                )
     return {
         "runs": runs,
         "mean_accuracy": statistics.mean(run["accuracy"] for run in runs),

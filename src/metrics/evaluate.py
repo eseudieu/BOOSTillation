@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ def evaluate(
     max_length: int = 512,
     device: torch.device | str | None = None,
     include_discriminator: bool = True,
+    progress_logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
     length_pairs = [pair for pair in pairs if _word_tokens(pair.teacher_response)]
     return {
@@ -43,6 +45,7 @@ def evaluate(
                 batch_size=batch_size,
                 max_length=max_length,
                 device=device,
+                progress_logger=progress_logger,
             ),
         },
         "response_length_ratio_student_over_teacher": (
@@ -60,6 +63,7 @@ def evaluate(
                 batch_size=batch_size,
                 max_length=max_length,
                 device=device,
+                progress_logger=progress_logger,
             )
             if include_discriminator
             else None
