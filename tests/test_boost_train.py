@@ -5,6 +5,7 @@ from io import StringIO
 import torch
 
 from src.boost.train import BOOSTedModel
+from src.utils import project_to_simplex
 
 
 class BoostedModelTests(unittest.TestCase):
@@ -83,7 +84,7 @@ class BoostedModelTests(unittest.TestCase):
                 squared_error = 0.0
                 n_prefixes = 0
                 for data, p_star_values in self.dataloader:
-                    p = self(data)
+                    p, _ = self._distribution_and_function_values(data)
                     squared_error += torch.sum(
                         (p - p_star_values.to(device=p.device)) ** 2
                     ).item()
@@ -116,11 +117,31 @@ class BoostedModelTests(unittest.TestCase):
         )
 
     def test_projection_keeps_each_output_on_the_probability_simplex(self):
-        projected = BOOSTedModel._project_to_simplex(torch.tensor([-0.2, 1.3]))
+        projected = project_to_simplex(torch.tensor([-0.2, 1.3]))
 
         torch.testing.assert_close(projected, torch.tensor([0.0, 1.0]))
         self.assertTrue(torch.all(projected >= 0))
         self.assertAlmostEqual(projected.sum().item(), 1.0)
+
+    def test_model_projects_after_aggregating_all_updates(self):
+        initial = torch.tensor([0.8, 0.15, 0.05])
+        model = BOOSTedModel(
+            p_0=lambda _: initial,
+            dataloader=[None],
+            F=[
+                lambda _: torch.tensor([0.0, 0.0, -1.0]),
+                lambda _: torch.tensor([0.0, 0.0, 1.0]),
+            ],
+            eps=0.1,
+            p_star=lambda _: torch.full((3,), 1 / 3),
+        )
+        model.W = [(0, 0.5), (1, 0.5)]
+
+        output = model(None)
+
+        torch.testing.assert_close(output, initial)
+        self.assertTrue(torch.all(output >= 0))
+        self.assertAlmostEqual(output.sum().item(), 1.0)
 
     def test_boost_updates_without_changing_model_parameters(self):
         model_parameters = torch.nn.Parameter(torch.tensor([0.8, 0.2]))

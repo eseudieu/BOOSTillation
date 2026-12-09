@@ -79,3 +79,105 @@ Model checkpoints and experiment results are excluded from version control.
 
 BOOST is not implemented by these scripts. The `models/boost/` directory is
 reserved for that experiment's checkpoint.
+
+## Response evaluation
+
+Compare paired teacher/student responses on held-out prompts with:
+
+```bash
+python -m src.metrics.evaluate \
+  --input results/qwen/test_responses.jsonl \
+  --output results/qwen/metrics.json
+```
+
+Each JSONL record must contain `teacher_response` and `student_response`, and
+either a text `prompt` or a `messages` list. The loader also accepts the
+project's existing `completion` field as the teacher response and
+`student_completion` as the student response. Evaluation reports:
+
+- Mean cosine similarity between masked-mean embeddings from
+  `sentence-transformers/all-MiniLM-L6-v2`.
+- Mean per-prompt student/teacher word-count ratio.
+- Mean case-insensitive unigram F1 as lexical overlap.
+- Prompt-response discriminator accuracy, empirical advantage (`accuracy -
+  0.5`), and ROC AUC. By default, the discriminator uses DistilBERT and
+  RoBERTa with three seeds; all responses for a prompt stay in the same
+  80/20 train/test split.
+
+The paper names response-length ratio and lexical overlap without specifying
+their tokenization or aggregation formulas. This implementation uses Unicode
+word tokens, averages per-prompt length ratios and unigram F1 scores, and
+labels teacher responses 0 and student responses 1. The required encoder and
+discriminator weights are downloaded from Hugging Face on first use and cached
+locally.
+
+### BOOST resource overhead
+
+The `src.metrics.space` utilities compare pre/post-BOOST checkpoint bytes on
+disk and in-memory parameter/buffer payload size. The `src.metrics.time`
+utilities benchmark both models on the same inputs and report relative
+per-input inference latency. Pass `device="cuda"` or `device="mps"` when
+benchmarking asynchronous accelerator inference so timings include device
+synchronization. Wrap the BOOST call with `run_boost_with_timing` to record its
+wall-clock training duration:
+
+```python
+from pathlib import Path
+
+from src.metrics.space import compare_checkpoint_sizes
+from src.metrics.time import compare_inference_times, run_boost_with_timing
+
+_, boost_training_seconds = run_boost_with_timing(boosted_model.BOOST)
+space = compare_checkpoint_sizes(Path("models/pre_boost"), Path("models/post_boost"))
+latency = compare_inference_times(
+    pre_boost_inference, post_boost_inference, held_out_inputs, device="mps"
+)
+```
+
+Inference callables should use the same generation or prediction workload and
+decoding settings; `held_out_inputs` should contain the identical prompt
+batches for both models.
+
+Run the full comparison using the existing family data and SFT/KL checkpoints:
+
+```bash
+python -m src.metrics.run_full_experiment
+```
+
+This uses every training record as one BOOST prefix, all 30 BOOST tests, and
+the full test-prompt split. It does not retrain the SFT/KL checkpoints. The
+four separate logs and their JSON reports are written under
+`results/full_boost_evaluation/`.
+Existing non-BOOST response files are reused when their input records,
+checkpoint files, and generation settings match. Use `--regenerate-nonboosted`
+to force fresh baseline generations.
+
+To also save full-vocabulary probabilities for teacher-forced completion tokens
+on both splits, add `--save-token-distributions`. Teacher arrays are shared per
+family; each technique gets separate non-BOOST and BOOST arrays. The `.npy`
+arrays can be memory-mapped, and each has an `.index.json` sidecar with example
+offsets and target token IDs. Prompt positions are excluded. At the default
+full-run size, expect about 421 GB (392 GiB) of distribution files before
+metadata. FP16 probabilities are quantized and very small values may round to
+zero, so KL computed from these files is approximate rather than exact.
+
+```bash
+python -m src.metrics.run_full_experiment \
+  --output-dir results/full_boost_evaluation/all_combinations_full \
+  --save-token-distributions
+```
+
+For a smaller deterministic sample that omits the CBOW test:
+
+```bash
+python -m src.metrics.run_full_experiment \
+  --train-limit 100 \
+  --test-limit 100 \
+  --disable-cbow \
+  --disable-context-dependent
+```
+
+When a limit is smaller than its split, records are sampled with seed 42.
+`--disable-context-dependent` excludes the entire context-dependent test group.
+
+To run only the Qwen SFT combination, add `--families qwen --techniques sft`.
