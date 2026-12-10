@@ -121,12 +121,17 @@ python -m src.metrics.run_baseline_evaluation \
   --output-dir results/baseline_evaluation
 ```
 
+Add `--original-prompts-only` to evaluate just the 1,000 original training
+prompts rather than all 6,000 augmented prefixes. The 200 test prompts and
+metric settings are unchanged. This option does not require the K=5 prefix
+file and ignores `--prefix-k` for evaluation.
+
 The command uses the K=5 prefix files, the SFT/KL checkpoints, training and
 test data, and the saved test references in
 `results/full_boost_evaluation/all_combinations_full/teacher_references/`.
 These artifacts are ignored by Git and must be copied to the GPU machine.
 Use `--teacher-reference-dir` if the reference files are elsewhere. No teacher
-model is loaded. Each student generates from the exact stored token prefix;
+model is loaded. Each student generates from the selected token prefix;
 the teacher response is the remaining suffix of the saved completion. Test
 references are checked against prompt IDs and messages, but their original
 generation settings were not recorded.
@@ -137,6 +142,8 @@ with matching inputs and settings resumes generation and reuses cached metrics.
 The terminal and per-student log files show response generation counts,
 embedding progress, and discriminator runs, epochs, and batches.
 If generation inputs or settings change, choose a new output directory.
+Updating the evaluator also changes response-cache signatures, even for
+unchanged test prompts, so old caches cannot be resumed with this version.
 The discriminator receives the decoded prefix as context and keeps the six
 variants of each training source in one partition. Defaults use both
 discriminator models and all three seeds; `--discriminator-models` and
@@ -151,6 +158,57 @@ word tokens; the report excludes those pairs from that metric and includes
 `response_length_ratio_num_pairs` and `response_length_ratio_excluded_pairs`.
 The K=5 files currently contain 51 such Qwen and 55 such Llama training
 references.
+
+### Evaluating saved BOOST adapters
+
+Copy the current `src/` code and each adapter to the GPU, preserving the
+paths below. For example, from the Mac (replace the SSH key path as needed):
+
+```bash
+cd /path/to/BOOSTillation
+KEY="$HOME/.ssh/YOUR_PRIVATE_KEY"
+HOST="ubuntu@YOUR_GPU_IP"
+rsync -avR --partial --progress --exclude='__pycache__/' \
+  -e "ssh -i '$KEY' -o IdentitiesOnly=yes" \
+  src/ \
+  results/full_boost_evaluation/qwen_sft_k5_local/qwen/sft/boost_adapter.pt \
+  results/full_boost_evaluation/qwen_kl_k5_local/qwen/kl/boost_adapter.pt \
+  results/full_boost_evaluation/llama_sft_k5_boost_only/llama/sft/boost_adapter.pt \
+  results/full_boost_evaluation/llama_kl_k5_boost_only/llama/kl/boost_adapter.pt \
+  "$HOST:~/BOOSTillation/"
+```
+
+On the GPU, activate the environment and run each combination:
+
+```bash
+cd ~/BOOSTillation
+source .venv/bin/activate
+python -m src.metrics.run_boosted_evaluation --family qwen --technique sft \
+  --adapter results/full_boost_evaluation/qwen_sft_k5_local/qwen/sft/boost_adapter.pt
+python -m src.metrics.run_boosted_evaluation --family qwen --technique kl \
+  --adapter results/full_boost_evaluation/qwen_kl_k5_local/qwen/kl/boost_adapter.pt
+python -m src.metrics.run_boosted_evaluation --family llama --technique sft \
+  --adapter results/full_boost_evaluation/llama_sft_k5_boost_only/llama/sft/boost_adapter.pt
+python -m src.metrics.run_boosted_evaluation --family llama --technique kl \
+  --adapter results/full_boost_evaluation/llama_kl_k5_boost_only/llama/kl/boost_adapter.pt
+```
+
+The evaluator loads the saved CBOW weights without retraining, rebuilds the
+other tests using the original 1,000 training records, and applies the saved
+updates at each generated token. It uses the same 6,000 augmented training
+prefixes, 200 test prompts, and metric defaults as the pre-BOOST evaluator.
+Responses and reports are resumable under
+`results/boosted_evaluation/<family>/<technique>/<train|test>/`; baseline
+outputs are left untouched. Add `--generation-only` to save responses without
+running metrics. Add `--original-prompts-only` to evaluate the same original
+training prompts as a baseline run with that option; all 1,000 training
+records are still used to reconstruct the saved BOOST tests.
+
+The existing adapters do not identify their source checkpoints or training
+data, so the evaluator cannot verify those pairings. Use each adapter with
+its matching student checkpoint, tokenizer, and original family training data.
+The notes above about truncated and empty saved teacher suffixes also apply to
+these comparisons.
 
 ### BOOST resource overhead
 
@@ -201,6 +259,11 @@ To train BOOST on the prepared original and teacher-augmented prefixes, add
 [data/README.md](data/README.md). Prefixes from the same teacher completion
 share a model forward pass. Without this option, BOOST continues to use one
 prompt prefix per training record.
+
+Add `--boost-only` to save the adapter and `boost_training.json` without
+generating responses or evaluating metrics. This mode does not load test
+prompts or teacher test references and cannot be combined with baseline
+reuse, baseline regeneration, or distribution capture options.
 
 Non-BOOST evaluation metrics are cached separately by response contents and
 evaluation settings. Existing reports without cache metadata are not reused.

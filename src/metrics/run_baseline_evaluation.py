@@ -33,15 +33,20 @@ def _training_examples(
     *,
     k: int,
     max_prompt_length: int,
+    original_prompts_only: bool = False,
 ) -> list[dict[str, Any]]:
     _, completions, prompts = _prepare_training_records(
         records, tokenizer, max_prompt_length
     )
     if tokenizer.eos_token_id is None:
         raise ValueError("The tokenizer must define EOS.")
-    groups = _load_augmented_prefix_groups(
-        prefix_path, records, prompts, completions,
-        k=k, eos_token_id=tokenizer.eos_token_id,
+    groups = (
+        [[prompt] for prompt in prompts]
+        if original_prompts_only
+        else _load_augmented_prefix_groups(
+            prefix_path, records, prompts, completions,
+            k=k, eos_token_id=tokenizer.eos_token_id,
+        )
     )
     examples = []
     for record, prompt, completion, group in zip(
@@ -212,6 +217,7 @@ def _run_family(family: str, args: argparse.Namespace, target_device: torch.devi
         "train": _training_examples(
             train, tokenizer, ROOT / "data" / family / f"boost_prefixes_k{args.prefix_k}.jsonl",
             k=args.prefix_k, max_prompt_length=args.max_prompt_length,
+            original_prompts_only=args.original_prompts_only,
         ),
         "test": _test_examples(
             test, tokenizer, args.teacher_reference_dir / f"{family}_test.jsonl",
@@ -274,6 +280,11 @@ def main() -> None:
     parser.add_argument("--train-limit", type=int, default=1000)
     parser.add_argument("--test-limit", type=int, default=200)
     parser.add_argument("--prefix-k", type=int, default=5)
+    parser.add_argument(
+        "--original-prompts-only",
+        action="store_true",
+        help="Evaluate only each original training prompt, not augmented prefixes.",
+    )
     parser.add_argument("--max-prompt-length", type=int, default=384)
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--generation-batch-size", type=int, default=2)

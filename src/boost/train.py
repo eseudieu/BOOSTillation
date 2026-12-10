@@ -72,7 +72,7 @@ class BOOSTedModel:
         p = p / mass
 
         function_values = []
-        for test_index, test in enumerate(self.F):
+        for test in self.F:
             if sparse_cbow and type(test) is CBOWNextTokenTest:
                 logits = test.logits(X)
                 if logits.shape != p.shape:
@@ -183,7 +183,7 @@ class BOOSTedModel:
                 device=current_distributions[0].device,
                 dtype=current_distributions[0].dtype,
             )
-            for (data, p_star_values), p, function_values in zip(
+            for (_, p_star_values), p, function_values in zip(
                 self.dataloader, current_distributions, test_values_by_prefix
             ):
                 delta_p = p - p_star_values.to(device=p.device, dtype=p.dtype)

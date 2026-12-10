@@ -21,6 +21,7 @@ from transformers import (
 )
 
 from src.boost.tests import (
+    CBOWNextTokenTest,
     make_cbow_test,
     make_context_dependent_tests,
     make_frequency_band_tests,
@@ -732,7 +733,7 @@ def _generate_responses(
             processors = LogitsProcessorList(
                 [
                     _BoostLogitsProcessor(
-                        boosted_model,
+                        boosted_model.W,
                         tests,
                         encoded["attention_mask"].detach().cpu(),
                     )
@@ -788,11 +789,11 @@ def _apply_updates(
 class _BoostLogitsProcessor(LogitsProcessor):
     def __init__(
         self,
-        boosted_model: BOOSTedModel,
+        updates: list[tuple[int, float]],
         tests: list[Any],
         initial_attention_mask: torch.Tensor,
     ) -> None:
-        self.boosted_model = boosted_model
+        self.updates = updates
         self.tests = tests
         self.initial_attention_mask = initial_attention_mask
         self.prompt_width = initial_attention_mask.shape[1]
@@ -816,7 +817,7 @@ class _BoostLogitsProcessor(LogitsProcessor):
                 probabilities,
                 prefix,
                 self.tests,
-                self.boosted_model.W,
+                self.updates,
             )
             processed[row] = probabilities.clamp_min(
                 torch.finfo(probabilities.dtype).tiny
@@ -832,6 +833,7 @@ def _build_tests(
     *,
     include_cbow: bool = True,
     include_context_dependent: bool = True,
+    pretrained_cbow: CBOWNextTokenTest | None = None,
 ) -> tuple[list[str], list[Any], Any | None]:
     frequencies = Counter(token_id for sequence in sequences for token_id in sequence)
     frequency_values = [frequencies.get(token_id, 0) for token_id in range(output_size)]
@@ -850,13 +852,15 @@ def _build_tests(
     tests.append(make_word_start_or_punctuation_test(tokenizer, output_size))
     cbow_test = None
     if include_cbow:
-        cbow_test = make_cbow_test(
-            sequences,
-            output_size,
-            top_k=min(32, output_size),
-            epochs=1,
-            seed=42,
-            device=training_device,
+        cbow_test = (
+            pretrained_cbow if pretrained_cbow is not None else make_cbow_test(
+                sequences,
+                output_size,
+                top_k=min(32, output_size),
+                epochs=1,
+                seed=42,
+                device=training_device,
+            )
         )
         names.append("cbow_top_32")
         tests.append(cbow_test)
@@ -1143,6 +1147,7 @@ def _run_combination(
     boost_prefix_groups: list[list[list[int]]] | None,
     skip_discriminators: bool,
     baseline_output_root: Path | None,
+    boost_only: bool = False,
 ) -> dict[str, Any]:
     logger.info(
         "Starting %s/%s with %d BOOST prefixes, %d training records, and %d test prompts",
@@ -1197,12 +1202,14 @@ def _run_combination(
         if baseline_output_root is not None
         else artifact_dir
     )
-    if baseline_output_root is not None and not baseline_source_dir.is_dir():
+    if not boost_only and baseline_output_root is not None and not baseline_source_dir.is_dir():
         raise FileNotFoundError(f"Baseline source directory does not exist: {baseline_source_dir}")
     manifest_path = baseline_source_dir / "baseline_manifest.json"
     manifest_matches = False
     unverified_legacy = False
-    if regenerate_nonboosted:
+    if boost_only:
+        logger.info("BOOST-only mode: skipping response generation and evaluation.")
+    elif regenerate_nonboosted:
         logger.info("Regenerating non-BOOST responses as requested.")
     elif manifest_path.is_file():
         try:
@@ -1224,7 +1231,10 @@ def _run_combination(
 
     baseline_train_path = baseline_source_dir / "train_nonboosted.jsonl"
     baseline_test_path = baseline_source_dir / "test_nonboosted.jsonl"
-    if regenerate_nonboosted or (manifest_path.is_file() and not manifest_matches):
+    if boost_only:
+        baseline_train = []
+        baseline_test = []
+    elif regenerate_nonboosted or (manifest_path.is_file() and not manifest_matches):
         baseline_train = None
         baseline_test = None
     else:
@@ -1262,7 +1272,7 @@ def _run_combination(
             logger=logger,
             generation_label="nonboosted train",
         )
-    else:
+    elif not boost_only:
         logger.info("Reusing %d cached non-BOOST train responses.", len(baseline_train))
     baseline_test_generated = baseline_test is None
     if baseline_test is None:
@@ -1276,7 +1286,7 @@ def _run_combination(
             logger=logger,
             generation_label="nonboosted test",
         )
-    else:
+    elif not boost_only:
         logger.info("Reusing %d cached non-BOOST test responses.", len(baseline_test))
 
     baseline_train_records = _pair_records(
@@ -1285,21 +1295,22 @@ def _run_combination(
     baseline_test_records = _pair_records(
         baseline_test_prompts, test_teacher_responses, baseline_test
     )
-    if baseline_train_generated or baseline_source_dir != artifact_dir:
+    if not boost_only and (baseline_train_generated or baseline_source_dir != artifact_dir):
         _write_jsonl(artifact_dir / "train_nonboosted.jsonl", baseline_train_records)
-    if baseline_test_generated or baseline_source_dir != artifact_dir:
+    if not boost_only and (baseline_test_generated or baseline_source_dir != artifact_dir):
         _write_jsonl(artifact_dir / "test_nonboosted.jsonl", baseline_test_records)
     if baseline_train_generated and baseline_test_generated:
         unverified_legacy = False
-    (artifact_dir / "baseline_manifest.json").write_text(
-        json.dumps(
-            {**baseline_manifest, "unverified_legacy": True}
-            if unverified_legacy
-            else baseline_manifest,
-            indent=2,
-        ) + "\n",
-        encoding="utf-8",
-    )
+    if not boost_only:
+        (artifact_dir / "baseline_manifest.json").write_text(
+            json.dumps(
+                {**baseline_manifest, "unverified_legacy": True}
+                if unverified_legacy
+                else baseline_manifest,
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
 
     logger.info("Computing %d student target distributions", len(train_prefixes))
     student_distributions = (
@@ -1448,6 +1459,22 @@ def _run_combination(
         "boost_converged": converged,
     }
     logger.info("Resource metrics:\n%s", json.dumps(space_metrics, indent=2))
+    if boost_only:
+        result = {
+            "family": family,
+            "technique": technique,
+            "num_boost_prefixes": len(train_prefixes),
+            "epsilon": epsilon,
+            "max_updates": max_updates,
+            "audit_seed": 42,
+            "test_names": test_names,
+            "updates_by_test": dict(update_counts),
+            "resources": space_metrics,
+        }
+        (artifact_dir / "boost_training.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8"
+        )
+        return result
 
     test_latency_prefixes = [
         {
@@ -1591,9 +1618,13 @@ def _run_family(
 ) -> dict[str, dict[str, Any]]:
     teacher_config_path, sft_config_path, kl_config_path = _FAMILY_MODELS[family]
     train_records = _read_jsonl(ROOT / "data" / family / "train.jsonl")
-    test_records = _read_jsonl(ROOT / "data" / family / "test_prompts.jsonl")
+    test_records = (
+        [] if args.boost_only
+        else _read_jsonl(ROOT / "data" / family / "test_prompts.jsonl")
+    )
     train_records = _select_records(train_records, args.train_limit, f"{family} train")
-    test_records = _select_records(test_records, args.test_limit, f"{family} test")
+    if not args.boost_only:
+        test_records = _select_records(test_records, args.test_limit, f"{family} test")
     teacher_config = load_config(ROOT / teacher_config_path)
     sft_config = load_config(ROOT / sft_config_path)
     tokenizer = AutoTokenizer.from_pretrained(ROOT / sft_config["output_dir"])
@@ -1647,17 +1678,19 @@ def _run_family(
         raise ValueError(
             f"{family} teacher output cannot represent the tokenizer vocabulary."
         )
-    test_teacher_responses = _load_teacher_test_references(
-        family,
-        test_records,
-        tokenizer,
-        teacher,
-        output_root,
-        max_prompt_length=args.max_prompt_length,
-        max_new_tokens=args.max_new_tokens,
-        batch_size=args.generation_batch_size,
-        logger=logger,
-        baseline_output_root=args.baseline_output_dir,
+    test_teacher_responses = (
+        [] if args.boost_only else _load_teacher_test_references(
+            family,
+            test_records,
+            tokenizer,
+            teacher,
+            output_root,
+            max_prompt_length=args.max_prompt_length,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.generation_batch_size,
+            logger=logger,
+            baseline_output_root=args.baseline_output_dir,
+        )
     )
     distribution_examples = None
     if args.save_token_distributions:
@@ -1807,6 +1840,7 @@ def _run_family(
             boost_prefix_groups=boost_prefix_groups,
             skip_discriminators=args.skip_discriminators,
             baseline_output_root=args.baseline_output_dir,
+            boost_only=args.boost_only,
         )
     (output_root / family / "summary.json").write_text(
         json.dumps(family_metrics, indent=2) + "\n", encoding="utf-8"
@@ -1867,6 +1901,11 @@ def main() -> None:
         help="Skip discriminator training and mark discriminator metrics as unmeasured.",
     )
     parser.add_argument(
+        "--boost-only",
+        action="store_true",
+        help="Train and save BOOST without generating responses or evaluating metrics.",
+    )
+    parser.add_argument(
         "--save-token-distributions",
         action="store_true",
         help=(
@@ -1884,6 +1923,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.boost_prefix_k is not None and args.boost_prefix_k < 1:
         parser.error("--boost-prefix-k must be positive")
+    if args.boost_only and (
+        args.save_token_distributions
+        or args.regenerate_nonboosted
+        or args.baseline_output_dir is not None
+    ):
+        parser.error("--boost-only cannot be combined with baseline or distribution options")
     if min(
         args.train_limit,
         args.test_limit,
@@ -1906,15 +1951,19 @@ def main() -> None:
 
     summary_logger = _logger(args.output_dir / "logs" / "presentation_summary.log")
     summary_logger.info(
-        "FULL EVALUATION SUMMARY: families=%s techniques=%s",
+        "%s: families=%s techniques=%s",
+        "BOOST TRAINING SUMMARY" if args.boost_only else "FULL EVALUATION SUMMARY",
         ",".join(args.families),
         ",".join(args.techniques),
     )
     for (family, technique), metrics in all_metrics.items():
-        summary_logger.info(
-            "%s",
-            _format_presentation_summary(family, technique, metrics),
-        )
+        if args.boost_only:
+            summary_logger.info("%s/%s BOOST: %s", family, technique, json.dumps(metrics))
+        else:
+            summary_logger.info(
+                "%s",
+                _format_presentation_summary(family, technique, metrics),
+            )
 
 
 if __name__ == "__main__":

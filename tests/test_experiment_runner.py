@@ -20,6 +20,7 @@ from src.metrics.run_full_experiment import (
     _pair_records,
     _evaluate_split,
     _read_cached_responses,
+    _run_combination,
     _save_token_distributions,
     _select_records,
     _teacher_forced_examples,
@@ -28,6 +29,64 @@ from src.metrics.run_full_experiment import (
 
 
 class ExperimentRunnerTests(unittest.TestCase):
+    def test_boost_only_saves_training_without_generating_or_evaluating_responses(self):
+        class FakeBooster:
+            def __init__(self, **kwargs):
+                self.W = [(0, -0.0002)]
+
+            def BOOST(self, **kwargs):
+                return 1.25
+
+        model = MagicMock()
+        model.to.return_value = model
+        model.get_output_embeddings.return_value.weight = torch.zeros((2, 1))
+        with TemporaryDirectory() as directory, patch(
+            "src.metrics.run_full_experiment.load_config",
+            return_value={"output_dir": "models/example"},
+        ), patch(
+            "src.metrics.run_full_experiment.AutoModelForCausalLM.from_pretrained",
+            return_value=model,
+        ), patch(
+            "src.metrics.run_full_experiment._next_token_distributions",
+            return_value=[torch.tensor([0.5, 0.5])],
+        ), patch.dict(
+            "src.metrics.run_full_experiment.teacher_distributions_by_family",
+            {"qwen": [torch.tensor([0.6, 0.4])]},
+        ), patch(
+            "src.metrics.run_full_experiment.BOOSTedModel", FakeBooster,
+        ), patch(
+            "src.metrics.run_full_experiment.checkpoint_size_bytes", return_value=100,
+        ), patch(
+            "src.metrics.run_full_experiment.model_tensor_size_bytes", return_value=100,
+        ), patch(
+            "src.metrics.run_full_experiment._generate_responses",
+        ) as generate, patch(
+            "src.metrics.run_full_experiment._evaluate_split",
+        ) as evaluate:
+            root = Path(directory)
+            result = _run_combination(
+                "qwen", "sft", root, MagicMock(),
+                [{"id": "a", "prompt": "question"}], [[1]], [[1]], [], [],
+                ["teacher"], [], MagicMock(__len__=lambda self: 2), [lambda _: None],
+                ["test"], None,
+                model_config_path="example.json", max_prompt_length=384,
+                max_new_tokens=128, batch_size=2, max_updates=10000,
+                epsilon=0.0002, training_device=torch.device("cpu"),
+                discriminator_models=("model",), seeds=(42,),
+                regenerate_nonboosted=False, distribution_examples=None,
+                boost_prefix_groups=None, skip_discriminators=False,
+                baseline_output_root=None, boost_only=True,
+            )
+            output = root / "qwen" / "sft"
+            self.assertTrue((output / "boost_adapter.pt").is_file())
+            self.assertEqual(json.loads((output / "boost_training.json").read_text()), result)
+            self.assertEqual(result["resources"]["boost_training_seconds"], 1.25)
+            self.assertEqual(result["num_boost_prefixes"], 1)
+            self.assertFalse((output / "baseline_manifest.json").exists())
+            self.assertFalse((output / "train_nonboosted.jsonl").exists())
+        generate.assert_not_called()
+        evaluate.assert_not_called()
+
     def test_grouped_distributions_match_independent_prefix_forwards(self):
         groups = [[[1, 2], [1, 2, 3], [1, 2, 3, 4]], [[5, 6], [5, 6, 7]]]
         for config_type, model_type in (
@@ -336,7 +395,7 @@ class ExperimentRunnerTests(unittest.TestCase):
             batch_size=1,
             logger=logger,
             generation_label="boosted train",
-            boosted_model=object(),
+            boosted_model=SimpleNamespace(W=[]),
             tests=[],
         )
 

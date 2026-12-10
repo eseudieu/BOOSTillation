@@ -1,4 +1,5 @@
 import json
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +35,43 @@ class BaselineEvaluationTests(unittest.TestCase):
         self.assertEqual(examples[1]["input_ids"], [10, 11, 1])
         self.assertEqual(examples[1]["prompt"], "10,11,1")
         self.assertTrue(all(e["source_id"] == "a" for e in examples))
+
+    def test_original_prompts_match_zero_offset_examples_without_prefix_file(self):
+        tokenizer = MagicMock(eos_token_id=99)
+        tokenizer.decode.side_effect = lambda ids, **kwargs: ",".join(map(str, ids))
+        records = [{"id": "a"}, {"id": "b"}]
+        prepared = ([], [[1, 2, 99], [3, 99]], [[10, 11], [20]])
+        groups = [[[10, 11], [10, 11, 1]], [[20], [20, 3]]]
+        with patch(
+            "src.metrics.run_baseline_evaluation._prepare_training_records",
+            return_value=prepared,
+        ), patch(
+            "src.metrics.run_baseline_evaluation._load_augmented_prefix_groups",
+            return_value=groups,
+        ) as load_groups:
+            augmented = _training_examples(
+                records, tokenizer, Path("prefixes"), k=1, max_prompt_length=2
+            )
+            originals = _training_examples(
+                records, tokenizer, Path("missing"), k=1, max_prompt_length=2,
+                original_prompts_only=True,
+            )
+        self.assertEqual(originals, [row for row in augmented if row["teacher_prefix_length"] == 0])
+        self.assertEqual([row["id"] for row in originals], ["a:0", "b:0"])
+        self.assertEqual([row["teacher_response"] for row in originals], ["1,2", "3"])
+        load_groups.assert_called_once()
+
+    def test_cli_passes_original_prompts_option_to_each_family(self):
+        from src.metrics.run_baseline_evaluation import main
+
+        with patch.object(sys, "argv", ["baseline", "--original-prompts-only"]), patch(
+            "src.metrics.run_baseline_evaluation._run_family"
+        ) as run_family, patch(
+            "src.metrics.run_baseline_evaluation.device", return_value=torch.device("cpu")
+        ):
+            main()
+        self.assertEqual(run_family.call_count, 2)
+        self.assertTrue(all(call.args[1].original_prompts_only for call in run_family.call_args_list))
 
     def test_test_references_require_matching_messages(self):
         tokenizer = MagicMock()

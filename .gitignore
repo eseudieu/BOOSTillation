@@ -15,9 +15,5 @@ logs/*
 results/*
 data/qwen/
 data/llama/
-!models/teacher/.gitkeep
-!models/student/.gitkeep
-!models/sft/.gitkeep
-!models/kl/.gitkeep
 !models/boost/.gitkeep
 !results/.gitkeep
